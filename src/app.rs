@@ -160,9 +160,13 @@ pub struct DesktopManagerApp {
     pub tray: Option<TrayManager>,
     pub bridge: Arc<Mutex<SharedTrayBridge>>,
     pub shutdown_clean: Arc<AtomicBool>,
+    pub window_hidden: Arc<AtomicBool>,
     pub start_minimized: bool,
     pub applied_initial_minimize: bool,
     pub last_tray_menu_signature: (usize, Option<String>, bool, bool, SpecialMode),
+    pub last_ddc_version: u64,
+    pub last_tray_tooltip: String,
+    pub startup_trim_at: Option<Instant>,
 }
 
 impl DesktopManagerApp {
@@ -215,16 +219,25 @@ impl DesktopManagerApp {
         let bl_bg = blue_light_engine.clone();
         let ddc_bg = ddc_worker.clone();
         let shutdown_clean = Arc::new(AtomicBool::new(false));
+        let window_hidden = Arc::new(AtomicBool::new(start_minimized));
         let shutdown_bg = Arc::clone(&shutdown_clean);
 
         let on_tray_cmd: Arc<dyn Fn(TrayCommand) + Send + Sync> = Arc::new(move |cmd| {
             handle_tray_command(cmd, &bridge_bg, &bl_bg, &ddc_bg, &shutdown_bg);
         });
 
-        let tray = match TrayManager::new(&config, false, cc.egui_ctx.clone(), on_tray_cmd) {
+        let tray = match TrayManager::new(
+            &config,
+            false,
+            cc.egui_ctx.clone(),
+            Arc::clone(&window_hidden),
+            on_tray_cmd,
+        ) {
             Ok(t) => Some(t),
             Err(e) => {
-                log::warn!("Tray initialization failed: {}", e);
+                #[cfg(debug_assertions)]
+                eprintln!("Tray initialization failed: {}", e);
+                let _ = e;
                 None
             }
         };
@@ -259,8 +272,12 @@ impl DesktopManagerApp {
             tray,
             bridge,
             shutdown_clean,
+            window_hidden,
             start_minimized,
             applied_initial_minimize: false,
+            last_ddc_version: u64::MAX,
+            last_tray_tooltip: String::new(),
+            startup_trim_at: Some(Instant::now() + Duration::from_secs(2)),
         };
 
         app.log_event(format!(
@@ -272,7 +289,7 @@ impl DesktopManagerApp {
 
     pub fn log_event(&mut self, msg: impl Into<String>) {
         let m = msg.into();
-        let ts = chrono::Local::now().format("%H:%M:%S");
+        let ts = crate::win32::format_hms_now();
         self.event_log.insert(0, format!("[{}] {}", ts, m));
         if self.event_log.len() > 80 {
             self.event_log.truncate(80);
@@ -499,12 +516,19 @@ impl DesktopManagerApp {
             let dirty = b.dirty_from_tray;
             let exit_req = b.exit_requested;
             let msg = b.last_tray_message.take();
-            b.dirty_from_tray = false;
-            (dirty, exit_req, msg, b.config.clone())
+            let new_cfg = if dirty {
+                b.dirty_from_tray = false;
+                Some(b.config.clone())
+            } else {
+                None
+            };
+            (dirty, exit_req, msg, new_cfg)
         };
 
         if dirty {
-            self.config = new_cfg;
+            if let Some(cfg) = new_cfg {
+                self.config = cfg;
+            }
             self.refresh_monitors();
         }
         if let Some(m) = msg {
@@ -553,7 +577,7 @@ impl DesktopManagerApp {
                     .frame(
                         egui::Frame::new()
                             .fill(egui::Color32::from_rgb(17, 20, 28))
-                            .stroke(egui::Stroke::new(2.0, egui::Color32::from_rgb(56, 189, 248)))
+                            .stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(56, 189, 248)))
                             .corner_radius(14.0),
                     )
                     .show(vctx, |ui| {
@@ -587,14 +611,26 @@ impl eframe::App for DesktopManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.start_minimized && !self.applied_initial_minimize {
             self.applied_initial_minimize = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.window_hidden.store(true, Ordering::SeqCst);
+            self.startup_trim_at = None;
+            crate::win32::trim_working_set();
+            return;
+        }
+
+        if let Some(trim_at) = self.startup_trim_at {
+            if Instant::now() >= trim_at {
+                self.startup_trim_at = None;
+                crate::win32::trim_working_set();
+            }
         }
 
         // Intercept close button to minimize to system tray if configured
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.config.minimize_to_tray_on_close && !self.shutdown_clean.load(Ordering::SeqCst) {
+                self.window_hidden.store(true, Ordering::SeqCst);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                crate::win32::trim_working_set();
                 return;
             } else {
                 self.blue_light_engine.shutdown();
@@ -602,23 +638,37 @@ impl eframe::App for DesktopManagerApp {
             }
         }
 
+        if self.window_hidden.load(Ordering::SeqCst) {
+            self.sync_from_tray_bridge(ctx);
+            return;
+        }
+
         self.sync_from_tray_bridge(ctx);
-        self.ddc_states = self.ddc_worker.snapshot();
+        let ddc_ver = self.ddc_worker.version();
+        if ddc_ver != self.last_ddc_version {
+            self.ddc_states = self.ddc_worker.snapshot();
+            self.last_ddc_version = ddc_ver;
+        }
         self.blue_light_status = self.blue_light_engine.status();
         self.refresh_tray_menu_if_needed();
 
         if let Some(tray) = &self.tray {
-            let mode_str = match self.config.blue_light.special_mode {
-                SpecialMode::Normal => format!("{:.0}K", self.blue_light_status.current_kelvin),
-                SpecialMode::Movie => "Movie Mode".to_string(),
-                SpecialMode::Darkroom => "Darkroom".to_string(),
-            };
             let state_str = if let Some(r) = &self.blue_light_status.disable_reason {
                 r.label()
             } else {
-                mode_str
+                match self.config.blue_light.special_mode {
+                    SpecialMode::Normal => {
+                        format!("{:.0}K", self.blue_light_status.current_kelvin)
+                    }
+                    SpecialMode::Movie => "Movie Mode".to_string(),
+                    SpecialMode::Darkroom => "Darkroom".to_string(),
+                }
             };
-            tray.update_tooltip(&format!("Desktop Manager — Blue Light Filter: {}", state_str));
+            let tip = format!("Desktop Manager — Blue Light Filter: {}", state_str);
+            if tip != self.last_tray_tooltip {
+                tray.update_tooltip(&tip);
+                self.last_tray_tooltip = tip;
+            }
         }
 
         // Check 15-second safety revert expiration
@@ -638,7 +688,20 @@ impl eframe::App for DesktopManagerApp {
         self.render_identify_viewports(ctx);
         crate::ui::render_app(ctx, self);
 
-        ctx.request_repaint_after(Duration::from_millis(250));
+        let needs_fast_tick = self.pending_revert.is_some()
+            || self.identify_until.is_some()
+            || self.blue_light_status.preview_hour.is_some()
+            || (self.blue_light_status.current_kelvin - self.blue_light_status.target_kelvin)
+                .abs()
+                > 1.0
+            || self.toast.is_some()
+            || self.startup_trim_at.is_some();
+
+        if needs_fast_tick {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(2000));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

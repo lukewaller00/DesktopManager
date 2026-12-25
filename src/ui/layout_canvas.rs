@@ -1,8 +1,6 @@
 use crate::app::MonitorDraft;
-use crate::ui::{
-    icons, semibold_font, widgets, ACCENT_AMBER, ACCENT_BLUE, ACCENT_GREEN, ACCENT_RED, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::ui::tokens::*;
+use crate::ui::{icons, widgets};
 use eframe::egui;
 
 /// Magnetic snapping in pixel coordinates against all other monitor edges and corners,
@@ -17,8 +15,8 @@ pub fn snap_monitor_with_guides(
     let w = drafts[idx].width as i32;
     let h = drafts[idx].height as i32;
 
-    let mut best_dx: Option<(i32, i32)> = None; // (delta, guide_x)
-    let mut best_dy: Option<(i32, i32)> = None; // (delta, guide_y)
+    let mut best_dx: Option<(i32, i32)> = None;
+    let mut best_dy: Option<(i32, i32)> = None;
 
     for (j, other) in drafts.iter().enumerate() {
         if j == idx {
@@ -34,10 +32,8 @@ pub fn snap_monitor_with_guides(
             ((other.x + ow) - (proposed_x + w), other.x + ow),
         ];
         for (dx, gx) in x_candidates {
-            if dx.abs() <= snap_threshold_px {
-                if best_dx.map_or(true, |(b, _)| dx.abs() < b.abs()) {
-                    best_dx = Some((dx, gx));
-                }
+            if dx.abs() <= snap_threshold_px && best_dx.map_or(true, |(b, _)| dx.abs() < b.abs()) {
+                best_dx = Some((dx, gx));
             }
         }
 
@@ -48,10 +44,8 @@ pub fn snap_monitor_with_guides(
             ((other.y + oh) - (proposed_y + h), other.y + oh),
         ];
         for (dy, gy) in y_candidates {
-            if dy.abs() <= snap_threshold_px {
-                if best_dy.map_or(true, |(b, _)| dy.abs() < b.abs()) {
-                    best_dy = Some((dy, gy));
-                }
+            if dy.abs() <= snap_threshold_px && best_dy.map_or(true, |(b, _)| dy.abs() < b.abs()) {
+                best_dy = Some((dy, gy));
             }
         }
     }
@@ -64,7 +58,6 @@ pub fn snap_monitor_with_guides(
     )
 }
 
-/// Magnetic snapping in pixel coordinates against all other monitor edges and corners.
 #[allow(dead_code)]
 pub fn snap_monitor_position(
     idx: usize,
@@ -160,7 +153,7 @@ pub fn render_layout_canvas(
     drafts: &mut [MonitorDraft],
     selected_idx: &mut usize,
 ) {
-    let state_id = ui.make_persistent_id("monitor_layout_canvas_state_v2");
+    let state_id = ui.make_persistent_id("monitor_layout_canvas_state_v3");
     let mut canvas_state = ui
         .ctx()
         .data_mut(|d| {
@@ -170,19 +163,36 @@ pub fn render_layout_canvas(
         })
         .unwrap_or((None, (0, 0), egui::Vec2::ZERO, None, None));
 
-    let desired_size = egui::vec2(ui.available_width(), 295.0);
-    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
+    // Split stage vertically: 252px Interactive Field + 36px dedicated Status Footer Strip
+    let field_h = 252.0;
+    let footer_h = 36.0;
+    let total_h = field_h + footer_h;
+    let (stage_rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), total_h), egui::Sense::hover());
 
-    // Deep recessed studio stage background (borderless)
-    painter.rect_filled(rect, 11.0, egui::Color32::from_rgb(12, 15, 22));
+    let field_rect = egui::Rect::from_min_size(stage_rect.min, egui::vec2(stage_rect.width(), field_h));
+    let footer_rect = egui::Rect::from_min_size(
+        egui::pos2(stage_rect.left(), field_rect.bottom()),
+        egui::vec2(stage_rect.width(), footer_h),
+    );
+
+    let response = ui.interact(
+        field_rect,
+        ui.make_persistent_id("monitor_layout_field_sense"),
+        egui::Sense::click_and_drag(),
+    );
+
+    let stage_painter = ui.painter_at(stage_rect);
+    stage_painter.rect_filled(stage_rect, RADIUS_XL, SURFACE_RECESSED);
+
+    let field_painter = ui.painter_at(field_rect);
 
     if drafts.is_empty() {
-        painter.text(
-            rect.center(),
+        field_painter.text(
+            field_rect.center(),
             egui::Align2::CENTER_CENTER,
             "No active monitors detected",
-            egui::FontId::proportional(14.0),
+            font_body(),
             TEXT_MUTED,
         );
         return;
@@ -201,7 +211,7 @@ pub fn render_layout_canvas(
 
     let world_w = (max_x - min_x).max(1920.0);
     let world_h = (max_y - min_y).max(1080.0);
-    let inner = rect.shrink2(egui::vec2(24.0, 28.0));
+    let inner = field_rect.shrink2(egui::vec2(SPACE_6, SPACE_5));
     let scale = (inner.width() / world_w).min(inner.height() / world_h);
     let world_cx = (min_x + max_x) * 0.5;
     let world_cy = (min_y + max_y) * 0.5;
@@ -213,16 +223,16 @@ pub fn render_layout_canvas(
         )
     };
 
-    // Subtle precision dot grid
-    let grid_step = 28.0;
-    let mut gx = rect.left() + 18.0;
-    while gx < rect.right() - 10.0 {
-        let mut gy = rect.top() + 18.0;
-        while gy < rect.bottom() - 28.0 {
-            painter.circle_filled(
+    // 24px dot grid (strict 8px multiple)
+    let grid_step = 24.0;
+    let mut gx = field_rect.left() + SPACE_4;
+    while gx < field_rect.right() - SPACE_2 {
+        let mut gy = field_rect.top() + SPACE_4;
+        while gy < field_rect.bottom() - SPACE_2 {
+            field_painter.circle_filled(
                 egui::pos2(gx, gy),
                 1.0,
-                egui::Color32::from_rgb(24, 30, 44),
+                egui::Color32::from_rgb(30, 36, 50),
             );
             gy += grid_step;
         }
@@ -285,7 +295,6 @@ pub fn render_layout_canvas(
     let active_guide_y = canvas_state.4;
     ui.ctx().data_mut(|d| d.insert_temp(state_id, canvas_state));
 
-    // Recompute rects after drag
     let mon_rects: Vec<egui::Rect> = drafts
         .iter()
         .map(|d| {
@@ -295,28 +304,28 @@ pub fn render_layout_canvas(
         })
         .collect();
 
-    // Draw magnetic snap alignment guides while dragging
+    // Dashed magnetic snap alignment guides while dragging
     if is_dragging_idx.is_some() {
         if let Some(gx) = active_guide_x {
             let sx = to_screen(gx as f32, 0.0).x;
-            painter.add(egui::Shape::dashed_line(
+            field_painter.add(egui::Shape::dashed_line(
                 &[
-                    egui::pos2(sx, rect.top() + 8.0),
-                    egui::pos2(sx, rect.bottom() - 30.0),
+                    egui::pos2(sx, field_rect.top() + SPACE_2),
+                    egui::pos2(sx, field_rect.bottom() - SPACE_2),
                 ],
-                egui::Stroke::new(1.0, ACCENT_BLUE.linear_multiply(0.45)),
+                egui::Stroke::new(1.0_f32, ACCENT_PRIMARY.linear_multiply(0.45)),
                 5.0,
                 4.0,
             ));
         }
         if let Some(gy) = active_guide_y {
             let sy = to_screen(0.0, gy as f32).y;
-            painter.add(egui::Shape::dashed_line(
+            field_painter.add(egui::Shape::dashed_line(
                 &[
-                    egui::pos2(rect.left() + 8.0, sy),
-                    egui::pos2(rect.right() - 8.0, sy),
+                    egui::pos2(field_rect.left() + SPACE_2, sy),
+                    egui::pos2(field_rect.right() - SPACE_2, sy),
                 ],
-                egui::Stroke::new(1.0, ACCENT_BLUE.linear_multiply(0.45)),
+                egui::Stroke::new(1.0_f32, ACCENT_PRIMARY.linear_multiply(0.45)),
                 5.0,
                 4.0,
             ));
@@ -336,124 +345,132 @@ pub fn render_layout_canvas(
         let r = mon_rects[i];
         let is_sel = i == *selected_idx;
 
-        // Soft drop shadow & selected glow
         if is_sel {
-            painter.rect_filled(r.expand(3.0), 10.0, ACCENT_BLUE.linear_multiply(0.16));
+            field_painter.rect_filled(r.expand(3.0), 10.0, ACCENT_PRIMARY.linear_multiply(0.14));
         }
 
-        // Sleek borderless tonal vertical gradient fill
         let inner_r = r.shrink(1.0);
         if is_sel {
             widgets::paint_vertical_gradient(
-                &painter,
+                &field_painter,
                 inner_r,
-                egui::Color32::from_rgb(31, 45, 70),
-                egui::Color32::from_rgb(19, 25, 38),
+                egui::Color32::from_rgb(34, 52, 78),
+                egui::Color32::from_rgb(22, 31, 48),
             );
             let rim = if has_overlap {
-                ACCENT_RED.linear_multiply(0.65)
+                ACCENT_RED.linear_multiply(0.75)
             } else {
-                ACCENT_BLUE.linear_multiply(0.55)
+                ACCENT_PRIMARY.linear_multiply(0.65)
             };
-            painter.rect_stroke(r, 7.0, egui::Stroke::new(1.2, rim), egui::StrokeKind::Inside);
+            field_painter.rect_stroke(
+                r,
+                RADIUS_MD,
+                egui::Stroke::new(1.5_f32, rim),
+                egui::StrokeKind::Inside,
+            );
         } else {
             widgets::paint_vertical_gradient(
-                &painter,
+                &field_painter,
                 inner_r,
-                egui::Color32::from_rgb(24, 30, 44),
-                egui::Color32::from_rgb(17, 21, 31),
+                egui::Color32::from_rgb(30, 36, 50),
+                egui::Color32::from_rgb(21, 26, 37),
             );
         }
 
-        // Minimalist monitor stand pedestal below the screen if space permits
+        // Minimal pedestal stand below monitor
         if r.width() > 50.0 {
             let stand_col = if is_sel {
-                ACCENT_BLUE.linear_multiply(0.55)
+                ACCENT_PRIMARY.linear_multiply(0.55)
             } else {
                 egui::Color32::from_rgb(54, 64, 86)
             };
             let cx = r.center().x;
-            painter.line_segment(
+            field_painter.line_segment(
                 [egui::pos2(cx, r.bottom()), egui::pos2(cx, r.bottom() + 6.0)],
-                egui::Stroke::new(2.0, stand_col),
+                egui::Stroke::new(2.0_f32, stand_col),
             );
-            painter.line_segment(
+            field_painter.line_segment(
                 [
                     egui::pos2(cx - 12.0, r.bottom() + 6.5),
                     egui::pos2(cx + 12.0, r.bottom() + 6.5),
                 ],
-                egui::Stroke::new(2.0, stand_col),
+                egui::Stroke::new(2.0_f32, stand_col),
             );
         }
 
-        // Index pill badge
+        // Index badge
         let badge_pos = r.left_top() + egui::vec2(14.0, 14.0);
-        painter.circle_filled(
+        field_painter.circle_filled(
             badge_pos,
             9.0,
             if is_sel {
-                ACCENT_BLUE
+                ACCENT_PRIMARY
             } else {
-                egui::Color32::from_rgb(52, 62, 84)
+                SURFACE_CONTROL_ACTIVE
             },
         );
-        painter.text(
+        field_painter.text(
             badge_pos,
             egui::Align2::CENTER_CENTER,
             format!("{}", i + 1),
-            semibold_font(11.0),
-            if is_sel {
-                egui::Color32::from_rgb(10, 15, 24)
-            } else {
-                TEXT_PRIMARY
-            },
+            font_micro(),
+            if is_sel { TEXT_ON_ACCENT } else { TEXT_PRIMARY },
         );
 
-        // Primary star badge
         if d.is_primary && r.width() > 60.0 {
             let star_rect = egui::Rect::from_center_size(
                 r.right_top() + egui::vec2(-14.0, 14.0),
-                egui::vec2(11.0, 11.0),
+                egui::vec2(12.0, 12.0),
             );
-            icons::paint_star_icon(&painter, star_rect, ACCENT_AMBER, true);
+            icons::paint_star_icon(&field_painter, star_rect, ACCENT_AMBER, true);
         }
 
         if r.width() > 75.0 && r.height() > 48.0 {
-            painter.text(
+            field_painter.text(
                 r.center() - egui::vec2(0.0, 7.0),
                 egui::Align2::CENTER_CENTER,
                 &d.friendly_name,
-                semibold_font(13.0),
+                font_label(),
                 TEXT_PRIMARY,
             );
-            painter.text(
+            field_painter.text(
                 r.center() + egui::vec2(0.0, 10.0),
                 egui::Align2::CENTER_CENTER,
-                format!("{}×{}  •  {} Hz", d.width, d.height, d.refresh_rate),
-                egui::FontId::monospace(10.5),
+                format!("{}×{} • {} Hz", d.width, d.height, d.refresh_rate),
+                font_mono_sm(),
                 TEXT_SECONDARY,
             );
         }
 
-        // Floating coordinate readout when dragging this monitor
         if is_dragging_idx == Some(i) {
             let coord_text = format!("X: {}  Y: {}", d.x, d.y);
             let pill_r = egui::Rect::from_center_size(
-                egui::pos2(r.center().x, (r.top() - 14.0).max(rect.top() + 12.0)),
-                egui::vec2(110.0, 18.0),
+                egui::pos2(r.center().x, (r.top() - 16.0).max(field_rect.top() + 14.0)),
+                egui::vec2(114.0, 20.0),
             );
-            painter.rect_filled(pill_r, 6.0, egui::Color32::from_rgb(18, 26, 42));
-            painter.text(
+            field_painter.rect_filled(pill_r, RADIUS_SM, SURFACE_OVERLAY);
+            field_painter.text(
                 pill_r.center(),
                 egui::Align2::CENTER_CENTER,
                 coord_text,
-                egui::FontId::monospace(10.5),
-                ACCENT_BLUE,
+                font_mono_sm(),
+                ACCENT_PRIMARY,
             );
         }
     }
 
-    // Bottom status bar inside stage
+    // Dedicated 36px Integrated Status Footer Strip (zero overlap with monitors)
+    stage_painter.rect_filled(
+        footer_rect,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: RADIUS_XL as u8,
+            se: RADIUS_XL as u8,
+        },
+        SURFACE_FOOTER_STRIP,
+    );
+
     let (status_text, status_col) = if has_overlap {
         (
             "Overlap detected — drag monitors apart or click Auto-Align",
@@ -471,13 +488,13 @@ pub fn render_layout_canvas(
         )
     };
 
-    let dot_c = rect.left_bottom() + egui::vec2(16.0, -14.0);
-    painter.circle_filled(dot_c, 3.5, status_col);
-    painter.text(
-        dot_c + egui::vec2(9.0, 0.0),
+    let dot_c = egui::pos2(footer_rect.left() + SPACE_4, footer_rect.center().y);
+    stage_painter.circle_filled(dot_c, 3.5, status_col);
+    stage_painter.text(
+        dot_c + egui::vec2(10.0, 0.0),
         egui::Align2::LEFT_CENTER,
         status_text,
-        egui::FontId::proportional(11.5),
+        font_caption(),
         if has_overlap || has_gap {
             status_col
         } else {

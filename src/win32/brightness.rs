@@ -1,5 +1,6 @@
 use crate::win32::utf16_to_string;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use windows::Win32::Devices::Display::{
@@ -36,24 +37,36 @@ enum DdcCommand {
 pub struct BrightnessWorker {
     tx: mpsc::Sender<DdcCommand>,
     states: Arc<Mutex<HashMap<String, DdcState>>>,
+    version: Arc<AtomicU64>,
 }
 
 impl BrightnessWorker {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::channel::<DdcCommand>();
         let states = Arc::new(Mutex::new(HashMap::new()));
+        let version = Arc::new(AtomicU64::new(0));
         let states_bg = Arc::clone(&states);
+        let version_bg = Arc::clone(&version);
 
         thread::Builder::new()
             .name("ddc-brightness-worker".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
-                worker_loop(rx, states_bg);
+                worker_loop(rx, states_bg, version_bg);
             })
             .expect("spawn ddc worker");
 
-        let worker = Self { tx, states };
+        let worker = Self {
+            tx,
+            states,
+            version,
+        };
         worker.refresh_all();
         worker
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn refresh_all(&self) {
@@ -83,7 +96,11 @@ impl BrightnessWorker {
     }
 }
 
-fn worker_loop(rx: mpsc::Receiver<DdcCommand>, states: Arc<Mutex<HashMap<String, DdcState>>>) {
+fn worker_loop(
+    rx: mpsc::Receiver<DdcCommand>,
+    states: Arc<Mutex<HashMap<String, DdcState>>>,
+    version: Arc<AtomicU64>,
+) {
     while let Ok(first_cmd) = rx.recv() {
         let mut pending = vec![first_cmd];
         while let Ok(cmd) = rx.try_recv() {
@@ -122,6 +139,7 @@ fn worker_loop(rx: mpsc::Receiver<DdcCommand>, states: Arc<Mutex<HashMap<String,
             let fresh = read_all_ddc_states();
             if let Ok(mut guard) = states.lock() {
                 *guard = fresh;
+                version.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -138,6 +156,7 @@ fn worker_loop(rx: mpsc::Receiver<DdcCommand>, states: Arc<Mutex<HashMap<String,
                         entry.last_error = Some(e);
                     }
                 }
+                version.fetch_add(1, Ordering::Release);
             }
         }
 
@@ -154,6 +173,7 @@ fn worker_loop(rx: mpsc::Receiver<DdcCommand>, states: Arc<Mutex<HashMap<String,
                         entry.last_error = Some(e);
                     }
                 }
+                version.fetch_add(1, Ordering::Release);
             }
         }
     }

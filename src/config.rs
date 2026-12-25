@@ -1,4 +1,3 @@
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -135,16 +134,6 @@ pub enum SpecialMode {
     Darkroom,
 }
 
-impl SpecialMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            SpecialMode::Normal => "Normal",
-            SpecialMode::Movie => "Movie Mode",
-            SpecialMode::Darkroom => "Darkroom Mode",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BlueLightSettings {
     pub enabled: bool,
@@ -227,8 +216,13 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> Option<PathBuf> {
-        ProjectDirs::from("com", "DesktopManager", "DesktopManager")
-            .map(|dirs| dirs.config_dir().join("config.json"))
+        std::env::var_os("APPDATA").map(|base| {
+            PathBuf::from(base)
+                .join("DesktopManager")
+                .join("DesktopManager")
+                .join("config")
+                .join("config.json")
+        })
     }
 
     pub fn load() -> Self {
@@ -237,7 +231,9 @@ impl AppConfig {
         };
         match fs::read_to_string(&path) {
             Ok(data) => serde_json::from_str(&data).unwrap_or_else(|e| {
-                log::warn!("Failed to parse config at {:?}: {}, using defaults", path, e);
+                #[cfg(debug_assertions)]
+                eprintln!("Failed to parse config at {:?}: {}, using defaults", path, e);
+                let _ = e;
                 Self::default()
             }),
             Err(_) => Self::default(),

@@ -1,21 +1,12 @@
 use crate::app::{DesktopManagerApp, ProfileEditorState};
 use crate::config::SavedProfile;
-use crate::ui::{
-    card_frame, icons, recessed_frame, semibold_font, widgets, ACCENT_BLUE, ACCENT_GREEN,
-    ACCENT_RED, BG_CARD, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::ui::tokens::*;
+use crate::ui::{card_frame, icons, recessed_frame, widgets};
 use eframe::egui;
 
-const PROFILE_SWATCHES: [[u8; 3]; 6] = [
-    [56, 189, 248],  // Sky Blue
-    [245, 158, 11],  // Amber
-    [52, 211, 153],  // Emerald
-    [168, 85, 247],  // Violet
-    [244, 63, 94],   // Rose
-    [99, 102, 241],  // Indigo
-];
-
 pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
+    let gutter = grid_gutter(ui.ctx());
+
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             widgets::section_header(
@@ -25,180 +16,78 @@ pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
             );
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(widgets::primary_button("+ Capture Current Setup", ACCENT_BLUE))
-                .clicked()
-            {
+            if widgets::primary_button(ui, "+ Capture Current Setup", ACCENT_PRIMARY).clicked() {
                 app.profile_editor = Some(ProfileEditorState::default());
             }
         });
     });
-    ui.add_space(12.0);
+    ui.add_space(SPACE_4);
 
     if app.config.saved_profiles.is_empty() {
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.add_space(28.0);
+                ui.add_space(SPACE_8);
                 let (ir, _) =
-                    ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
-                icons::paint_layers_icon(ui.painter(), ir, ACCENT_BLUE);
-                ui.add_space(8.0);
+                    ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
+                icons::paint_layers_icon(ui.painter(), ir, ACCENT_PRIMARY);
+                ui.add_space(SPACE_3);
                 ui.label(
                     egui::RichText::new("No saved profiles yet")
-                        .font(semibold_font(16.0))
+                        .font(font_card_title())
                         .color(TEXT_PRIMARY),
                 );
+                ui.add_space(SPACE_1);
                 ui.label(
                     egui::RichText::new(
                         "Save presets like Gaming (165Hz), Color-Accurate Work, or Late Night Movie.",
                     )
-                    .size(12.5)
+                    .font(font_body())
                     .color(TEXT_SECONDARY),
                 );
-                ui.add_space(14.0);
-                if ui
-                    .add(widgets::primary_button("+ Capture Current Setup", ACCENT_BLUE))
-                    .clicked()
+                ui.add_space(SPACE_4);
+                if widgets::primary_button(ui, "+ Capture Current Setup", ACCENT_PRIMARY).clicked()
                 {
                     app.profile_editor = Some(ProfileEditorState::default());
                 }
-                ui.add_space(24.0);
+                ui.add_space(SPACE_8);
             });
         });
     } else {
-        let profiles = app.config.saved_profiles.clone();
         let mut action_apply: Option<String> = None;
         let mut action_update: Option<String> = None;
         let mut action_duplicate: Option<String> = None;
         let mut action_delete: Option<String> = None;
         let mut action_edit: Option<SavedProfile> = None;
 
-        for pair in profiles.chunks(2) {
-            ui.columns(2, |cols| {
-                for (col_idx, p) in pair.iter().enumerate() {
-                    let is_active =
-                        app.config.active_profile_id.as_deref() == Some(p.id.as_str());
-                    let accent = egui::Color32::from_rgb(p.color[0], p.color[1], p.color[2]);
-
-                    let frame = egui::Frame::new()
-                        .fill(if is_active {
-                            accent.linear_multiply(0.10)
-                        } else {
-                            BG_CARD
-                        })
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(14.0)
-                        .inner_margin(egui::Margin::same(16));
-
-                    frame.show(&mut cols[col_idx], |ui| {
-                        ui.horizontal(|ui| {
-                            let (bar_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(5.0, 40.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(bar_rect, 2.5, accent);
-
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&p.name)
-                                            .font(semibold_font(15.5))
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    if is_active {
-                                        widgets::pill_badge(ui, "ACTIVE", accent);
-                                    }
-                                });
-                                if !p.description.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(&p.description)
-                                            .size(12.0)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                }
-                            });
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(widgets::primary_button("Apply", accent))
-                                        .clicked()
-                                    {
-                                        action_apply = Some(p.id.clone());
-                                    }
-                                },
-                            );
-                        });
-
-                        ui.add_space(10.0);
-
-                        // Capability pills
-                        ui.horizontal_wrapped(|ui| {
-                            widgets::pill_badge(
-                                ui,
-                                &format!("{} MONITORS", p.monitors.len()),
-                                TEXT_SECONDARY,
-                            );
-                            if p.include_layout {
-                                widgets::pill_badge(ui, "LAYOUT", ACCENT_BLUE);
-                            }
-                            if p.include_mode {
-                                widgets::pill_badge(ui, "RES / HZ", ACCENT_BLUE);
-                            }
-                            if p.include_brightness {
-                                widgets::pill_badge(ui, "BRIGHTNESS", ACCENT_GREEN);
-                            }
-                            if p.include_blue_light {
-                                widgets::pill_badge(
-                                    ui,
-                                    "BLUE LIGHT",
-                                    egui::Color32::from_rgb(245, 158, 11),
-                                );
-                            }
-                            if p.include_icc {
-                                widgets::pill_badge(
-                                    ui,
-                                    "ICC",
-                                    egui::Color32::from_rgb(168, 85, 247),
-                                );
-                            }
-                        });
-
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if ui.add(widgets::secondary_button("Update")).clicked() {
-                                action_update = Some(p.id.clone());
-                            }
-                            if ui.add(widgets::secondary_button("Edit")).clicked() {
-                                action_edit = Some(p.clone());
-                            }
-                            if ui.add(widgets::secondary_button("Copy")).clicked() {
-                                action_duplicate = Some(p.id.clone());
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let del_btn = egui::Button::new(
-                                        egui::RichText::new("Delete")
-                                            .font(semibold_font(12.0))
-                                            .color(ACCENT_RED),
-                                    )
-                                    .fill(ACCENT_RED.linear_multiply(0.14))
-                                    .stroke(egui::Stroke::NONE)
-                                    .corner_radius(8.0)
-                                    .min_size(egui::vec2(0.0, 30.0));
-                                    if ui.add(del_btn).clicked() {
-                                        action_delete = Some(p.id.clone());
-                                    }
-                                },
-                            );
-                        });
-                    });
+        let active_id = app.config.active_profile_id.as_deref().map(str::to_owned);
+        for pair in app.config.saved_profiles.chunks(2) {
+            widgets::two_col_grid(ui, gutter, |ui, col| {
+                if col == 0 {
+                    render_profile_card(
+                        ui,
+                        &pair[0],
+                        active_id.as_deref() == Some(pair[0].id.as_str()),
+                        &mut action_apply,
+                        &mut action_update,
+                        &mut action_duplicate,
+                        &mut action_delete,
+                        &mut action_edit,
+                    );
+                } else if let Some(p) = pair.get(1) {
+                    render_profile_card(
+                        ui,
+                        p,
+                        active_id.as_deref() == Some(p.id.as_str()),
+                        &mut action_apply,
+                        &mut action_update,
+                        &mut action_duplicate,
+                        &mut action_delete,
+                        &mut action_edit,
+                    );
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(SPACE_4);
         }
 
         if let Some(id) = action_apply {
@@ -218,7 +107,7 @@ pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
         if let Some(id) = action_duplicate {
             if let Some(orig) = app.config.saved_profiles.iter().find(|p| p.id == id).cloned() {
                 let mut copy = orig;
-                copy.id = format!("prof_{}", chrono::Local::now().timestamp_millis());
+                copy.id = format!("prof_{}", crate::win32::unix_millis_now());
                 copy.name = format!("{} (Copy)", copy.name);
                 app.config.saved_profiles.push(copy);
                 app.save_config();
@@ -248,9 +137,14 @@ pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
         }
     }
 
-    // Modernized Profile Capture / Edit Modal
+    // Capture / Edit Profile Modal with full-viewport backdrop scrim
     let mut close_modal = false;
     let mut save_modal = false;
+    if app.profile_editor.is_some() {
+        if widgets::modal_scrim(ui.ctx(), "profile_editor_scrim", true) {
+            close_modal = true;
+        }
+    }
     if let Some(ed) = &mut app.profile_editor {
         let title = if ed.editing_id.is_some() {
             "Edit Saved Profile"
@@ -261,98 +155,127 @@ pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .frame(
                 egui::Frame::new()
-                    .fill(BG_CARD)
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(16.0)
+                    .fill(SURFACE_OVERLAY)
+                    .stroke(egui::Stroke::new(1.0_f32, TONAL_RIM_OVERLAY))
+                    .corner_radius(RADIUS_2XL)
                     .shadow(egui::epaint::Shadow {
-                        offset: [0, 14],
-                        blur: 32,
+                        offset: [0, 16],
+                        blur: 36,
                         spread: 0,
-                        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+                        color: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 190),
                     })
-                    .inner_margin(egui::Margin::same(22)),
+                    .inner_margin(egui::Margin::same(SPACE_6 as i8)),
             )
             .show(ui.ctx(), |ui| {
-                ui.set_min_width(390.0);
+                ui.set_width(372.0);
                 ui.label(
                     egui::RichText::new(title)
-                        .font(semibold_font(17.0))
+                        .font(font_semibold(18.0))
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(10.0);
+                ui.add_space(SPACE_4);
 
                 ui.label(
                     egui::RichText::new("Profile Name")
-                        .font(semibold_font(12.0))
+                        .font(font_caption())
                         .color(TEXT_SECONDARY),
                 );
                 ui.add(egui::TextEdit::singleline(&mut ed.name).desired_width(f32::INFINITY));
-                ui.add_space(6.0);
+                ui.add_space(SPACE_3);
 
                 ui.label(
                     egui::RichText::new("Description (optional)")
-                        .font(semibold_font(12.0))
+                        .font(font_caption())
                         .color(TEXT_SECONDARY),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut ed.description).desired_width(f32::INFINITY),
                 );
-                ui.add_space(10.0);
+                ui.add_space(SPACE_4);
 
                 ui.label(
                     egui::RichText::new("Accent Color")
-                        .font(semibold_font(12.0))
+                        .font(font_caption())
                         .color(TEXT_SECONDARY),
                 );
+                ui.add_space(SPACE_1);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
                     for swatch in PROFILE_SWATCHES {
                         let col = egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
                         let selected = ed.color == swatch;
                         let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
-                        ui.painter().circle_filled(rect.center(), 10.0, col);
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                        // Tonal halo ring when selected (zero harsh white stroke)
                         if selected {
-                            ui.painter().circle_stroke(
-                                rect.center(),
-                                12.5,
-                                egui::Stroke::new(2.0, egui::Color32::WHITE),
-                            );
+                            ui.painter()
+                                .circle_filled(rect.center(), 13.0, col.linear_multiply(0.55));
+                            ui.painter()
+                                .circle_filled(rect.center(), 11.0, SURFACE_OVERLAY);
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .circle_filled(rect.center(), 12.0, col.linear_multiply(0.28));
                         }
+                        ui.painter().circle_filled(rect.center(), 9.0, col);
                         if resp.clicked() {
                             ed.color = swatch;
                         }
                     }
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(SPACE_4);
                 ui.label(
                     egui::RichText::new("Included Settings")
-                        .font(semibold_font(12.5))
+                        .font(font_label())
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(4.0);
+                ui.add_space(SPACE_1);
 
                 recessed_frame().show(ui, |ui| {
                     let accent = egui::Color32::from_rgb(ed.color[0], ed.color[1], ed.color[2]);
-                    modal_toggle_line(ui, "Monitor placement & primary display", &mut ed.include_layout, accent);
-                    modal_toggle_line(ui, "Resolution, refresh rate (Hz) & orientation", &mut ed.include_mode, accent);
-                    modal_toggle_line(ui, "Brightness & contrast (DDC/CI / software)", &mut ed.include_brightness, accent);
-                    modal_toggle_line(ui, "Blue light filter schedule & temperatures", &mut ed.include_blue_light, accent);
-                    modal_toggle_line(ui, "ICC color profile per monitor", &mut ed.include_icc, accent);
+                    modal_toggle_line(
+                        ui,
+                        "Monitor placement & primary display",
+                        &mut ed.include_layout,
+                        accent,
+                    );
+                    modal_toggle_line(
+                        ui,
+                        "Resolution, refresh rate (Hz) & orientation",
+                        &mut ed.include_mode,
+                        accent,
+                    );
+                    modal_toggle_line(
+                        ui,
+                        "Brightness & contrast (DDC/CI / software)",
+                        &mut ed.include_brightness,
+                        accent,
+                    );
+                    modal_toggle_line(
+                        ui,
+                        "Blue light filter schedule & temperatures",
+                        &mut ed.include_blue_light,
+                        accent,
+                    );
+                    modal_toggle_line(
+                        ui,
+                        "ICC color profile per monitor",
+                        &mut ed.include_icc,
+                        accent,
+                    );
                 });
 
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(widgets::primary_button("Save Profile", ACCENT_BLUE))
-                        .clicked()
-                    {
+                ui.add_space(SPACE_5);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                    if widgets::primary_button(ui, "Save Profile", ACCENT_PRIMARY).clicked() {
                         save_modal = true;
                     }
-                    if ui.add(widgets::secondary_button("Cancel")).clicked() {
+                    if widgets::secondary_button(ui, "Cancel").clicked() {
                         close_modal = true;
                     }
                 });
@@ -385,7 +308,7 @@ pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
                 app.save_config();
                 app.notify(format!("Updated profile '{}'", name));
             } else {
-                let id = format!("prof_{}", chrono::Local::now().timestamp_millis());
+                let id = format!("prof_{}", crate::win32::unix_millis_now());
                 let new_prof = SavedProfile {
                     id: id.clone(),
                     name: name.clone(),
@@ -410,12 +333,117 @@ pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_profile_card(
+    ui: &mut egui::Ui,
+    p: &SavedProfile,
+    is_active: bool,
+    action_apply: &mut Option<String>,
+    action_update: &mut Option<String>,
+    action_duplicate: &mut Option<String>,
+    action_delete: &mut Option<String>,
+    action_edit: &mut Option<SavedProfile>,
+) {
+    let accent = egui::Color32::from_rgb(p.color[0], p.color[1], p.color[2]);
+    let fill = if is_active {
+        SURFACE_CARD.lerp_to_gamma(accent, 0.08)
+    } else {
+        SURFACE_CARD
+    };
+
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(RADIUS_XL)
+        .inner_margin(egui::Margin::same(SPACE_5 as i8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(4.0, 36.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar_rect, 2.0, accent);
+
+                ui.add_space(SPACE_1);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = SPACE_OPT_2;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&p.name)
+                                .font(font_card_title())
+                                .color(TEXT_PRIMARY),
+                        );
+                        if is_active {
+                            widgets::pill_badge(ui, "ACTIVE", accent);
+                        }
+                    });
+                    if !p.description.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&p.description)
+                                .font(font_caption())
+                                .color(TEXT_SECONDARY),
+                        );
+                    }
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::primary_button(ui, "Apply", accent).clicked() {
+                        *action_apply = Some(p.id.clone());
+                    }
+                });
+            });
+
+            ui.add_space(SPACE_3);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(SPACE_1, SPACE_1);
+                widgets::pill_badge(
+                    ui,
+                    &format!("{} MONITORS", p.monitors.len()),
+                    TEXT_SECONDARY,
+                );
+                if p.include_layout {
+                    widgets::pill_badge(ui, "LAYOUT", ACCENT_PRIMARY);
+                }
+                if p.include_mode {
+                    widgets::pill_badge(ui, "RES / HZ", ACCENT_PRIMARY);
+                }
+                if p.include_brightness {
+                    widgets::pill_badge(ui, "BRIGHTNESS", ACCENT_GREEN);
+                }
+                if p.include_blue_light {
+                    widgets::pill_badge(ui, "BLUE LIGHT", ACCENT_AMBER);
+                }
+                if p.include_icc {
+                    widgets::pill_badge(ui, "ICC", ACCENT_INDIGO);
+                }
+            });
+
+            ui.add_space(SPACE_4);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_2;
+                if widgets::compact_secondary_button(ui, "Update").clicked() {
+                    *action_update = Some(p.id.clone());
+                }
+                if widgets::compact_secondary_button(ui, "Edit").clicked() {
+                    *action_edit = Some(p.clone());
+                }
+                if widgets::compact_secondary_button(ui, "Copy").clicked() {
+                    *action_duplicate = Some(p.id.clone());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::danger_button(ui, "Delete").clicked() {
+                        *action_delete = Some(p.id.clone());
+                    }
+                });
+            });
+        });
+}
+
 fn modal_toggle_line(ui: &mut egui::Ui, label: &str, val: &mut bool, accent: egui::Color32) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(12.5).color(TEXT_PRIMARY));
+        ui.set_min_height(30.0);
+        ui.label(egui::RichText::new(label).font(font_body()).color(TEXT_PRIMARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             widgets::toggle_switch(ui, val, accent);
         });
     });
-    ui.add_space(2.0);
+    ui.add_space(SPACE_1);
 }

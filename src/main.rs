@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod config;
 mod blue_light;
+mod config;
 mod tray;
 mod ui;
 mod win32;
@@ -10,8 +10,6 @@ mod win32;
 use app::DesktopManagerApp;
 
 fn main() -> eframe::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     let native_options = eframe::NativeOptions {
@@ -20,7 +18,13 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1240.0, 820.0])
             .with_min_inner_size([980.0, 660.0])
             .with_decorations(false)
+            .with_visible(!start_minimized)
             .with_icon(tray::load_eframe_icon()),
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
+        vsync: true,
+        persist_window: false,
         ..Default::default()
     };
 

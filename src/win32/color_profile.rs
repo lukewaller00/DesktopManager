@@ -1,5 +1,6 @@
 use crate::win32::{to_wide_null, utf16_to_string};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::UI::ColorSystem::{
@@ -72,68 +73,80 @@ pub fn parse_icc_metadata(path: &Path) -> IccMetadata {
         version: "?".to_string(),
     };
 
-    let Ok(bytes) = fs::read(path) else {
-        return fallback;
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return fallback,
     };
-    if bytes.len() < 132 {
+
+    let mut header = [0u8; 132];
+    if file.read_exact(&mut header).is_err() {
         return fallback;
     }
 
-    let major = bytes[8];
-    let minor = (bytes[9] >> 4) & 0x0f;
+    let major = header[8];
+    let minor = (header[9] >> 4) & 0x0f;
     let version = format!("{}.{}", major, minor);
-    let color_space = String::from_utf8_lossy(&bytes[16..20]).trim().to_string();
+    let color_space = String::from_utf8_lossy(&header[16..20]).trim().to_string();
 
-    let tag_count = u32::from_be_bytes([bytes[128], bytes[129], bytes[130], bytes[131]]) as usize;
+    let tag_count = u32::from_be_bytes([header[128], header[129], header[130], header[131]]) as usize;
+    let clamped_tags = tag_count.min(256);
+    let mut table = vec![0u8; clamped_tags * 12];
+    if file.read_exact(&mut table).is_err() {
+        return fallback;
+    }
+
     let mut description = None;
 
-    for i in 0..tag_count.min(256) {
-        let off = 132 + i * 12;
-        if off + 12 > bytes.len() {
-            break;
-        }
-        let sig = &bytes[off..off + 4];
+    for i in 0..clamped_tags {
+        let off = i * 12;
+        let sig = &table[off..off + 4];
         if sig == b"desc" {
-            let tag_offset =
-                u32::from_be_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]])
-                    as usize;
+            let tag_offset = u32::from_be_bytes([
+                table[off + 4],
+                table[off + 5],
+                table[off + 6],
+                table[off + 7],
+            ]) as u64;
             let tag_size = u32::from_be_bytes([
-                bytes[off + 8],
-                bytes[off + 9],
-                bytes[off + 10],
-                bytes[off + 11],
+                table[off + 8],
+                table[off + 9],
+                table[off + 10],
+                table[off + 11],
             ]) as usize;
-            if tag_offset + 12 <= bytes.len() && tag_offset + tag_size <= bytes.len() {
-                let tag = &bytes[tag_offset..tag_offset + tag_size];
-                if &tag[0..4] == b"desc" && tag.len() >= 12 {
-                    let ascii_len =
-                        u32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]) as usize;
-                    let end = (12 + ascii_len).min(tag.len());
-                    if end > 12 {
-                        let s = String::from_utf8_lossy(&tag[12..end])
-                            .trim_matches('\0')
-                            .trim()
-                            .to_string();
-                        if !s.is_empty() {
-                            description = Some(s);
+            let read_len = tag_size.min(4096);
+            if read_len >= 12 && file.seek(SeekFrom::Start(tag_offset)).is_ok() {
+                let mut tag = vec![0u8; read_len];
+                if file.read_exact(&mut tag).is_ok() {
+                    if &tag[0..4] == b"desc" && tag.len() >= 12 {
+                        let ascii_len =
+                            u32::from_be_bytes([tag[8], tag[9], tag[10], tag[11]]) as usize;
+                        let end = (12 + ascii_len).min(tag.len());
+                        if end > 12 {
+                            let s = String::from_utf8_lossy(&tag[12..end])
+                                .trim_matches('\0')
+                                .trim()
+                                .to_string();
+                            if !s.is_empty() {
+                                description = Some(s);
+                            }
                         }
-                    }
-                } else if &tag[0..4] == b"mluc" && tag.len() >= 28 {
-                    let record_len =
-                        u32::from_be_bytes([tag[20], tag[21], tag[22], tag[23]]) as usize;
-                    let str_off =
-                        u32::from_be_bytes([tag[24], tag[25], tag[26], tag[27]]) as usize;
-                    if str_off + record_len <= tag.len() && record_len >= 2 {
-                        let u16_chars: Vec<u16> = tag[str_off..str_off + record_len]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                            .collect();
-                        let s = String::from_utf16_lossy(&u16_chars)
-                            .trim_matches('\0')
-                            .trim()
-                            .to_string();
-                        if !s.is_empty() {
-                            description = Some(s);
+                    } else if &tag[0..4] == b"mluc" && tag.len() >= 28 {
+                        let record_len =
+                            u32::from_be_bytes([tag[20], tag[21], tag[22], tag[23]]) as usize;
+                        let str_off =
+                            u32::from_be_bytes([tag[24], tag[25], tag[26], tag[27]]) as usize;
+                        if str_off + record_len <= tag.len() && record_len >= 2 {
+                            let u16_chars: Vec<u16> = tag[str_off..str_off + record_len]
+                                .chunks_exact(2)
+                                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                                .collect();
+                            let s = String::from_utf16_lossy(&u16_chars)
+                                .trim_matches('\0')
+                                .trim()
+                                .to_string();
+                            if !s.is_empty() {
+                                description = Some(s);
+                            }
                         }
                     }
                 }
@@ -306,7 +319,8 @@ pub fn set_default_profile(device_key: &str, profile_filename: &str) -> Result<(
         );
         if !assoc_ok.as_bool() {
             // May already be associated; continue to set default and check that result
-            log::debug!("WcsAssociateColorProfileWithDevice returned false (possibly already associated)");
+            #[cfg(debug_assertions)]
+            eprintln!("WcsAssociateColorProfileWithDevice returned false (possibly already associated)");
         }
         let def_ok = WcsSetDefaultColorProfile(
             WCS_PROFILE_MANAGEMENT_SCOPE_CURRENT_USER,

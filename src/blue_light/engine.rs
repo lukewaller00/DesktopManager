@@ -1,22 +1,21 @@
-use crate::config::{BlueLightSettings, SpecialMode, TransitionSpeed};
 use crate::blue_light::color_temp::build_gamma_ramp;
 use crate::blue_light::solar::{
     compute_target_kelvin_and_phase, current_local_hour_and_offset, resolve_sunrise_sunset,
     SolarPhase,
 };
+use crate::config::{BlueLightSettings, SpecialMode, TransitionSpeed};
 use crate::win32::foreground::{inspect_foreground_window, ForegroundInfo};
 use crate::win32::gamma::GammaManager;
-use chrono::{DateTime, Duration, Local};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant};
 
 #[derive(Debug, Clone)]
 pub enum DisableReason {
     UserDisabled,
-    ForOneHour(DateTime<Local>),
+    ForOneHour(Instant),
     UntilSunrise,
     FullscreenApp(String),
     ExcludedApp(String),
@@ -27,8 +26,8 @@ impl DisableReason {
         match self {
             DisableReason::UserDisabled => "Off".to_string(),
             DisableReason::ForOneHour(until) => {
-                let rem = (*until - Local::now()).num_minutes().max(0);
-                format!("Paused ({}m left)", rem + 1)
+                let rem_secs = until.saturating_duration_since(Instant::now()).as_secs();
+                format!("Paused ({}m left)", (rem_secs / 60) + 1)
             }
             DisableReason::UntilSunrise => "Paused until sunrise".to_string(),
             DisableReason::FullscreenApp(app) => format!("Paused (Fullscreen: {})", app),
@@ -74,7 +73,8 @@ struct SharedEngineData {
     settings: BlueLightSettings,
     monitors: Vec<String>,
     software_brightness: HashMap<String, f32>,
-    disabled_until: Option<DateTime<Local>>,
+    data_version: u64,
+    disabled_until: Option<Instant>,
     disabled_until_sunrise: bool,
     sunrise_watch_prev_before: Option<bool>,
     preview_started: Option<Instant>,
@@ -85,7 +85,7 @@ struct SharedEngineData {
 
 #[derive(Clone)]
 pub struct BlueLightEngine {
-    shared: Arc<Mutex<SharedEngineData>>,
+    shared: Arc<(Mutex<SharedEngineData>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
 }
 
@@ -96,24 +96,29 @@ impl BlueLightEngine {
         software_brightness: HashMap<String, f32>,
         restore_on_exit: bool,
     ) -> Self {
-        let shared = Arc::new(Mutex::new(SharedEngineData {
-            settings: initial_settings,
-            monitors,
-            software_brightness,
-            disabled_until: None,
-            disabled_until_sunrise: false,
-            sunrise_watch_prev_before: None,
-            preview_started: None,
-            instant_snap: true,
-            restore_on_exit,
-            status: BlueLightRuntimeStatus::default(),
-        }));
+        let shared = Arc::new((
+            Mutex::new(SharedEngineData {
+                settings: initial_settings,
+                monitors,
+                software_brightness,
+                data_version: 1,
+                disabled_until: None,
+                disabled_until_sunrise: false,
+                sunrise_watch_prev_before: None,
+                preview_started: None,
+                instant_snap: true,
+                restore_on_exit,
+                status: BlueLightRuntimeStatus::default(),
+            }),
+            Condvar::new(),
+        ));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_bg = Arc::clone(&shared);
         let stop_bg = Arc::clone(&stop_flag);
 
         thread::Builder::new()
-            .name("blue-light-gamma-engine".into())
+            .name("blue-light-engine".into())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 engine_loop(shared_bg, stop_bg);
             })
@@ -123,94 +128,111 @@ impl BlueLightEngine {
     }
 
     pub fn update_settings(&self, settings: BlueLightSettings, instant_snap: bool) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.settings = settings;
+            g.data_version = g.data_version.wrapping_add(1);
             if instant_snap {
                 g.instant_snap = true;
             }
+            self.shared.1.notify_one();
         }
     }
 
     pub fn update_monitors(&self, monitors: Vec<String>, software_brightness: HashMap<String, f32>) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.monitors = monitors;
             g.software_brightness = software_brightness;
+            g.data_version = g.data_version.wrapping_add(1);
             g.instant_snap = true;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn set_software_brightness(&self, device_name: &str, brightness: f32) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.software_brightness
                 .insert(device_name.to_string(), brightness.clamp(0.15, 1.0));
+            g.data_version = g.data_version.wrapping_add(1);
             g.instant_snap = true;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn set_restore_on_exit(&self, restore: bool) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.restore_on_exit = restore;
         }
     }
 
     pub fn toggle_enabled(&self) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.settings.enabled = !g.settings.enabled;
             if g.settings.enabled {
                 g.disabled_until = None;
                 g.disabled_until_sunrise = false;
             }
+            g.data_version = g.data_version.wrapping_add(1);
             g.instant_snap = true;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn disable_for_one_hour(&self) {
-        if let Ok(mut g) = self.shared.lock() {
-            g.disabled_until = Some(Local::now() + Duration::hours(1));
+        if let Ok(mut g) = self.shared.0.lock() {
+            g.disabled_until = Some(Instant::now() + StdDuration::from_secs(3600));
             g.disabled_until_sunrise = false;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn disable_until_sunrise(&self) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.disabled_until = None;
             g.disabled_until_sunrise = true;
             g.sunrise_watch_prev_before = None;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn clear_temporary_disables(&self) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.settings.enabled = true;
             g.disabled_until = None;
             g.disabled_until_sunrise = false;
+            g.data_version = g.data_version.wrapping_add(1);
             g.instant_snap = true;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn set_special_mode(&self, mode: SpecialMode) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.settings.special_mode = mode;
+            g.data_version = g.data_version.wrapping_add(1);
             g.instant_snap = true;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn start_24h_preview(&self) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.preview_started = Some(Instant::now());
             g.instant_snap = true;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn stop_24h_preview(&self) {
-        if let Ok(mut g) = self.shared.lock() {
+        if let Ok(mut g) = self.shared.0.lock() {
             g.preview_started = None;
             g.instant_snap = true;
+            self.shared.1.notify_one();
         }
     }
 
     pub fn status(&self) -> BlueLightRuntimeStatus {
         self.shared
+            .0
             .lock()
             .map(|g| g.status.clone())
             .unwrap_or_default()
@@ -218,6 +240,7 @@ impl BlueLightEngine {
 
     pub fn is_paused_temporarily(&self) -> bool {
         self.shared
+            .0
             .lock()
             .map(|g| g.disabled_until.is_some() || g.disabled_until_sunrise)
             .unwrap_or(false)
@@ -225,10 +248,14 @@ impl BlueLightEngine {
 
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.shared.1.notify_one();
     }
 }
 
-fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>) {
+fn engine_loop(
+    shared: Arc<(Mutex<SharedEngineData>, Condvar)>,
+    stop_flag: Arc<AtomicBool>,
+) {
     let mut gamma = GammaManager::new();
     let mut current_kelvin = 6500.0f32;
     let mut last_tick = Instant::now();
@@ -237,22 +264,24 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
     let mut last_applied_state: HashMap<String, (i32, i32, u8, bool)> = HashMap::new();
     let mut last_reapply = Instant::now();
 
+    let mut cached_version = 0u64;
+    let mut cached_settings = BlueLightSettings::default();
+    let mut cached_monitors: Vec<String> = Vec::new();
+    let mut cached_soft_bright: HashMap<String, f32> = HashMap::new();
+
     while !stop_flag.load(Ordering::SeqCst) {
         let now_inst = Instant::now();
         let dt = now_inst.duration_since(last_tick).as_secs_f32().min(2.0);
         last_tick = now_inst;
 
-        if now_inst.duration_since(last_fg_poll) >= StdDuration::from_millis(800) {
+        if now_inst.duration_since(last_fg_poll) >= StdDuration::from_millis(1000) {
             last_fg = inspect_foreground_window();
             last_fg_poll = now_inst;
         }
 
-        let (date, real_hour, tz_offset) = current_local_hour_and_offset();
+        let (doy, real_hour, tz_offset) = current_local_hour_and_offset();
 
         let (
-            settings,
-            monitors,
-            soft_bright,
             instant_snap,
             preview_hour,
             disable_reason,
@@ -261,21 +290,27 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
             target_kelvin,
             phase,
         ) = {
-            let mut g = match shared.lock() {
+            let mut g = match shared.0.lock() {
                 Ok(g) => g,
                 Err(_) => break,
             };
 
-            let (sunrise_h, sunset_h, _) = resolve_sunrise_sunset(&g.settings, date, tz_offset);
+            if g.data_version != cached_version {
+                cached_settings = g.settings.clone();
+                cached_monitors = g.monitors.clone();
+                cached_soft_bright = g.software_brightness.clone();
+                cached_version = g.data_version;
+            }
 
-            // Check temporary 1-hour expiry
+            let (sunrise_h, sunset_h, _) =
+                resolve_sunrise_sunset(&cached_settings, doy, tz_offset);
+
             if let Some(until) = g.disabled_until {
-                if Local::now() >= until {
+                if Instant::now() >= until {
                     g.disabled_until = None;
                 }
             }
 
-            // Check disable-until-sunrise crossing
             if g.disabled_until_sunrise {
                 let is_before = real_hour < sunrise_h;
                 if let Some(prev_before) = g.sunrise_watch_prev_before {
@@ -290,7 +325,6 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
                 }
             }
 
-            // Preview mode (8 seconds = 24 hours)
             let preview_h = if let Some(started) = g.preview_started {
                 let elapsed = started.elapsed().as_secs_f32();
                 if elapsed >= 8.0 {
@@ -305,22 +339,25 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
 
             let eval_hour = preview_h.unwrap_or(real_hour);
             let (tgt_k, phase) =
-                compute_target_kelvin_and_phase(&g.settings, date, eval_hour, tz_offset);
+                compute_target_kelvin_and_phase(&cached_settings, doy, eval_hour, tz_offset);
 
             let reason = if preview_h.is_some() {
                 None
-            } else if !g.settings.enabled {
+            } else if !cached_settings.enabled {
                 Some(DisableReason::UserDisabled)
             } else if let Some(until) = g.disabled_until {
                 Some(DisableReason::ForOneHour(until))
             } else if g.disabled_until_sunrise {
                 Some(DisableReason::UntilSunrise)
-            } else if g.settings.disable_fullscreen && last_fg.is_fullscreen {
+            } else if cached_settings.disable_fullscreen && last_fg.is_fullscreen {
                 Some(DisableReason::FullscreenApp(
-                    last_fg.exe_name.clone().unwrap_or_else(|| "Fullscreen".into()),
+                    last_fg
+                        .exe_name
+                        .clone()
+                        .unwrap_or_else(|| "Fullscreen".into()),
                 ))
             } else if let Some(exe) = &last_fg.exe_name {
-                if g.settings
+                if cached_settings
                     .disabled_apps
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case(exe))
@@ -336,18 +373,7 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
             let snap = g.instant_snap || preview_h.is_some();
             g.instant_snap = false;
 
-            (
-                g.settings.clone(),
-                g.monitors.clone(),
-                g.software_brightness.clone(),
-                snap,
-                preview_h,
-                reason,
-                sunrise_h,
-                sunset_h,
-                tgt_k,
-                phase,
-            )
+            (snap, preview_h, reason, sunrise_h, sunset_h, tgt_k, phase)
         };
 
         let effective_active = disable_reason.is_none();
@@ -360,9 +386,9 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
         if instant_snap {
             current_kelvin = goal_kelvin;
         } else {
-            let max_step = match settings.transition_speed {
-                TransitionSpeed::Fast => 250.0 * dt, // ~20s full range
-                TransitionSpeed::Slow => 1.5 * dt,   // ~60m full range
+            let max_step = match cached_settings.transition_speed {
+                TransitionSpeed::Fast => 250.0 * dt,
+                TransitionSpeed::Slow => 1.5 * dt,
             };
             let diff = goal_kelvin - current_kelvin;
             if diff.abs() <= max_step {
@@ -377,19 +403,19 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
             last_reapply = now_inst;
         }
 
-        for dev in &monitors {
-            let excluded = settings
+        for dev in &cached_monitors {
+            let excluded = cached_settings
                 .excluded_monitors
                 .iter()
                 .any(|m| m.eq_ignore_ascii_case(dev));
             let active_for_dev = effective_active && !excluded;
-            let bright = soft_bright.get(dev).copied().unwrap_or(1.0);
+            let bright = cached_soft_bright.get(dev).copied().unwrap_or(1.0);
             let dev_kelvin = if active_for_dev { current_kelvin } else { 6500.0 };
 
             let key = (
-                (dev_kelvin.round() as i32),
-                ((bright * 100.0).round() as i32),
-                settings.special_mode as u8,
+                dev_kelvin.round() as i32,
+                (bright * 100.0).round() as i32,
+                cached_settings.special_mode as u8,
                 active_for_dev,
             );
 
@@ -399,17 +425,28 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
                     &baseline,
                     dev_kelvin,
                     bright,
-                    settings.special_mode,
+                    cached_settings.special_mode,
                     active_for_dev,
                 );
                 if let Err(e) = gamma.apply_ramp(dev, &ramp) {
-                    log::debug!("Gamma apply note for {}: {}", dev, e);
+                    #[cfg(debug_assertions)]
+                    eprintln!("Gamma apply note for {}: {}", dev, e);
+                    let _ = e;
                 }
                 last_applied_state.insert(dev.clone(), key);
             }
         }
 
-        if let Ok(mut g) = shared.lock() {
+        let transitioning = (goal_kelvin - current_kelvin).abs() > 0.5 || preview_hour.is_some();
+        let sleep_dur = if transitioning {
+            StdDuration::from_millis(100)
+        } else {
+            StdDuration::from_millis(1000)
+        };
+
+        if let Ok(g) = shared.0.lock() {
+            // Update shared status before sleeping
+            let mut g = g;
             g.status = BlueLightRuntimeStatus {
                 current_kelvin,
                 target_kelvin,
@@ -423,15 +460,13 @@ fn engine_loop(shared: Arc<Mutex<SharedEngineData>>, stop_flag: Arc<AtomicBool>)
                 extended_gamma_limited: gamma.extended_range_limited,
                 extended_gamma_registry_enabled: gamma.extended_range_registry_enabled,
             };
+            if !stop_flag.load(Ordering::SeqCst) {
+                let _ = shared.1.wait_timeout(g, sleep_dur);
+            }
         }
-
-        thread::sleep(StdDuration::from_millis(250));
     }
 
-    let restore = shared
-        .lock()
-        .map(|g| g.restore_on_exit)
-        .unwrap_or(true);
+    let restore = shared.0.lock().map(|g| g.restore_on_exit).unwrap_or(true);
     if restore {
         gamma.restore_all();
     }

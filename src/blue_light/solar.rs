@@ -1,5 +1,5 @@
 use crate::config::{BlueLightSettings, ScheduleMode};
-use chrono::{Datelike, Local, NaiveDate, Timelike};
+use crate::win32::local_time_info;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CityPreset {
@@ -67,9 +67,9 @@ impl SolarPhase {
     }
 }
 
-/// NOAA solar declination and equation of time for a given date.
-fn solar_decl_and_eot(date: NaiveDate) -> (f64, f64) {
-    let doy = date.ordinal() as f64;
+/// NOAA solar declination and equation of time for a given day of year (1..=366).
+fn solar_decl_and_eot(day_of_year: u16) -> (f64, f64) {
+    let doy = day_of_year as f64;
     let gamma = 2.0 * std::f64::consts::PI / 365.0 * (doy - 1.0);
     let eq_time = 229.18
         * (0.000075
@@ -90,10 +90,10 @@ fn solar_decl_and_eot(date: NaiveDate) -> (f64, f64) {
 pub fn compute_solar_day(
     latitude: f64,
     longitude: f64,
-    date: NaiveDate,
+    day_of_year: u16,
     tz_offset_seconds: i32,
 ) -> SolarDayInfo {
-    let (decl, eq_time) = solar_decl_and_eot(date);
+    let (decl, eq_time) = solar_decl_and_eot(day_of_year);
     let lat_rad = latitude.clamp(-89.9, 89.9).to_radians();
     let tz_hours = tz_offset_seconds as f64 / 3600.0;
 
@@ -137,11 +137,11 @@ pub fn compute_solar_day(
 pub fn solar_elevation_deg(
     latitude: f64,
     longitude: f64,
-    date: NaiveDate,
+    day_of_year: u16,
     local_hour: f32,
     tz_offset_seconds: i32,
 ) -> f64 {
-    let (decl, eq_time) = solar_decl_and_eot(date);
+    let (decl, eq_time) = solar_decl_and_eot(day_of_year);
     let lat_rad = latitude.clamp(-89.9, 89.9).to_radians();
     let tz_hours = tz_offset_seconds as f64 / 3600.0;
     let true_solar_min =
@@ -154,12 +154,10 @@ pub fn solar_elevation_deg(
     sin_elev.asin().to_degrees()
 }
 
-pub fn current_local_hour_and_offset() -> (NaiveDate, f32, i32) {
-    let now = Local::now();
-    let date = now.date_naive();
-    let hour = now.hour() as f32 + now.minute() as f32 / 60.0 + now.second() as f32 / 3600.0;
-    let offset = now.offset().local_minus_utc();
-    (date, hour, offset)
+pub fn current_local_hour_and_offset() -> (u16, f32, i32) {
+    let now = local_time_info();
+    let hour = now.hour as f32 + now.minute as f32 / 60.0 + now.second as f32 / 3600.0;
+    (now.day_of_year, hour, now.tz_offset_seconds)
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -181,7 +179,7 @@ fn wrapped_hour_diff(hour: f32, reference: f32) -> f32 {
 
 pub fn resolve_sunrise_sunset(
     settings: &BlueLightSettings,
-    date: NaiveDate,
+    day_of_year: u16,
     tz_offset_seconds: i32,
 ) -> (f32, f32, Option<SolarDayInfo>) {
     match &settings.schedule_mode {
@@ -190,7 +188,7 @@ pub fn resolve_sunrise_sunset(
             longitude,
             ..
         } => {
-            let info = compute_solar_day(*latitude, *longitude, date, tz_offset_seconds);
+            let info = compute_solar_day(*latitude, *longitude, day_of_year, tz_offset_seconds);
             (info.sunrise_hour, info.sunset_hour, Some(info))
         }
         ScheduleMode::Manual {
@@ -203,7 +201,7 @@ pub fn resolve_sunrise_sunset(
 
 pub fn compute_target_kelvin_and_phase(
     settings: &BlueLightSettings,
-    date: NaiveDate,
+    day_of_year: u16,
     local_hour: f32,
     tz_offset_seconds: i32,
 ) -> (f32, SolarPhase) {
@@ -222,8 +220,10 @@ pub fn compute_target_kelvin_and_phase(
             longitude,
             ..
         } => {
-            let info = compute_solar_day(*latitude, *longitude, date, tz_offset_seconds);
-            let elev = solar_elevation_deg(*latitude, *longitude, date, local_hour, tz_offset_seconds) as f32;
+            let info = compute_solar_day(*latitude, *longitude, day_of_year, tz_offset_seconds);
+            let elev =
+                solar_elevation_deg(*latitude, *longitude, day_of_year, local_hour, tz_offset_seconds)
+                    as f32;
             // Smooth twilight ramp between -6 deg (civil twilight) and +6 deg (golden hour)
             let factor = smoothstep(-6.0, 6.0, elev);
             (factor, info.sunrise_hour, info.sunset_hour)
@@ -311,10 +311,12 @@ pub fn format_hour(hour: f32) -> String {
 mod tests {
     use super::*;
 
+    use crate::win32::day_of_year;
+
     #[test]
     fn solar_nyc_equinox() {
-        let date = NaiveDate::from_ymd_opt(2026, 3, 20).unwrap();
-        let info = compute_solar_day(40.7128, -74.0060, date, -4 * 3600);
+        let doy = day_of_year(2026, 3, 20);
+        let info = compute_solar_day(40.7128, -74.0060, doy, -4 * 3600);
         assert!(!info.polar_day && !info.polar_night);
         assert!((info.sunrise_hour - 7.0).abs() < 0.5, "sunrise={}", info.sunrise_hour);
         assert!((info.sunset_hour - 19.1).abs() < 0.5, "sunset={}", info.sunset_hour);
@@ -322,8 +324,8 @@ mod tests {
 
     #[test]
     fn solar_polar_no_nan() {
-        let winter = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
-        let summer = NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
+        let winter = day_of_year(2026, 12, 21);
+        let summer = day_of_year(2026, 6, 21);
         let w = compute_solar_day(89.0, 0.0, winter, 0);
         let s = compute_solar_day(89.0, 0.0, summer, 0);
         assert!(w.polar_night);
@@ -334,9 +336,9 @@ mod tests {
     #[test]
     fn target_kelvin_day_vs_night() {
         let settings = BlueLightSettings::default();
-        let date = NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
-        let (noon_k, noon_phase) = compute_target_kelvin_and_phase(&settings, date, 13.0, -4 * 3600);
-        let (night_k, _) = compute_target_kelvin_and_phase(&settings, date, 23.5, -4 * 3600);
+        let doy = day_of_year(2026, 6, 21);
+        let (noon_k, noon_phase) = compute_target_kelvin_and_phase(&settings, doy, 13.0, -4 * 3600);
+        let (night_k, _) = compute_target_kelvin_and_phase(&settings, doy, 23.5, -4 * 3600);
         assert!(noon_k > 6000.0);
         assert_eq!(noon_phase, SolarPhase::Daytime);
         assert!(night_k < 2500.0);

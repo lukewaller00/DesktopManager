@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, SpecialMode};
 use egui::ViewportCommand;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -97,6 +98,7 @@ impl TrayManager {
         config: &AppConfig,
         filter_paused_temp: bool,
         egui_ctx: egui::Context,
+        window_hidden: Arc<AtomicBool>,
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
     ) -> Result<Self, String> {
         let icon = Icon::from_rgba(create_procedural_icon_rgba(32), 32, 32)
@@ -111,63 +113,58 @@ impl TrayManager {
             .map_err(|e| format!("Failed building tray icon: {}", e))?;
 
         let ids_arc = Arc::new(Mutex::new(ids));
-        let ids_bg = Arc::clone(&ids_arc);
 
-        std::thread::Builder::new()
-            .name("tray-event-listener".into())
-            .spawn(move || {
-                let menu_rx = MenuEvent::receiver();
-                let tray_rx = TrayIconEvent::receiver();
-                loop {
-                    while let Ok(ev) = menu_rx.try_recv() {
-                        let cmd = {
-                            let guard = ids_bg.lock().unwrap();
-                            if ev.id == guard.open {
-                                Some(TrayCommand::ShowWindow)
-                            } else if ev.id == guard.blue_light_toggle {
-                                Some(TrayCommand::ToggleBlueLight)
-                            } else if ev.id == guard.blue_light_1h {
-                                Some(TrayCommand::DisableOneHour)
-                            } else if ev.id == guard.blue_light_sunrise {
-                                Some(TrayCommand::DisableUntilSunrise)
-                            } else if ev.id == guard.blue_light_movie {
-                                Some(TrayCommand::ToggleMovieMode)
-                            } else if ev.id == guard.blue_light_darkroom {
-                                Some(TrayCommand::ToggleDarkroomMode)
-                            } else if ev.id == guard.exit {
-                                Some(TrayCommand::ExitApp)
-                            } else {
-                                guard
-                                    .profiles
-                                    .get(&ev.id)
-                                    .cloned()
-                                    .map(TrayCommand::ApplyProfile)
-                            }
-                        };
-                        if let Some(c) = cmd {
-                            dispatch_cmd(c, &egui_ctx, &on_command);
-                        }
-                    }
-
-                    while let Ok(ev) = tray_rx.try_recv() {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
-                        } = ev
-                        {
-                            dispatch_cmd(TrayCommand::ShowWindow, &egui_ctx, &on_command);
-                        }
-                    }
-
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+        // Zero-thread event-driven handlers (eliminates 20Hz polling thread).
+        let ids_menu = Arc::clone(&ids_arc);
+        let ctx_menu = egui_ctx.clone();
+        let hidden_menu = Arc::clone(&window_hidden);
+        let cb_menu = Arc::clone(&on_command);
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            let cmd = {
+                let Ok(guard) = ids_menu.lock() else {
+                    return;
+                };
+                if ev.id == guard.open {
+                    Some(TrayCommand::ShowWindow)
+                } else if ev.id == guard.blue_light_toggle {
+                    Some(TrayCommand::ToggleBlueLight)
+                } else if ev.id == guard.blue_light_1h {
+                    Some(TrayCommand::DisableOneHour)
+                } else if ev.id == guard.blue_light_sunrise {
+                    Some(TrayCommand::DisableUntilSunrise)
+                } else if ev.id == guard.blue_light_movie {
+                    Some(TrayCommand::ToggleMovieMode)
+                } else if ev.id == guard.blue_light_darkroom {
+                    Some(TrayCommand::ToggleDarkroomMode)
+                } else if ev.id == guard.exit {
+                    Some(TrayCommand::ExitApp)
+                } else {
+                    guard
+                        .profiles
+                        .get(&ev.id)
+                        .cloned()
+                        .map(TrayCommand::ApplyProfile)
                 }
-            })
-            .map_err(|e| format!("Failed spawning tray listener: {}", e))?;
+            };
+            if let Some(c) = cmd {
+                dispatch_cmd(c, &ctx_menu, &hidden_menu, &cb_menu);
+            }
+        }));
+
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = ev
+            {
+                dispatch_cmd(TrayCommand::ShowWindow, &egui_ctx, &window_hidden, &on_command);
+            }
+        }));
 
         Ok(Self {
             _tray_icon: tray_icon,
@@ -191,16 +188,20 @@ impl TrayManager {
 fn dispatch_cmd(
     cmd: TrayCommand,
     ctx: &egui::Context,
+    window_hidden: &Arc<AtomicBool>,
     on_command: &Arc<dyn Fn(TrayCommand) + Send + Sync>,
 ) {
     match &cmd {
         TrayCommand::ShowWindow => {
+            window_hidden.store(false, Ordering::SeqCst);
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
+            return;
         }
         TrayCommand::ExitApp => {
+            window_hidden.store(false, Ordering::SeqCst);
             on_command(cmd);
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -210,7 +211,9 @@ fn dispatch_cmd(
         _ => {}
     }
     on_command(cmd);
-    ctx.request_repaint();
+    if !window_hidden.load(Ordering::SeqCst) {
+        ctx.request_repaint();
+    }
 }
 
 fn build_menu(config: &AppConfig, filter_paused_temp: bool) -> (Menu, MenuIds) {
