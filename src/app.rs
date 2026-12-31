@@ -610,6 +610,7 @@ impl DesktopManagerApp {
                 self.shutdown_clean.store(true, Ordering::SeqCst);
                 self.blue_light_engine.shutdown();
                 self.ddc_worker.shutdown();
+                let _ = self.config.save();
                 self.window_hidden.store(false, Ordering::SeqCst);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 ctx.request_repaint();
@@ -690,6 +691,11 @@ impl eframe::App for DesktopManagerApp {
             self.blue_light_engine.shutdown();
             self.ddc_worker.shutdown();
             let _ = self.config.save();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if self.shutdown_clean.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
