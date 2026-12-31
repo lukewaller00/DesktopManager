@@ -1,21 +1,12 @@
-use crate::config::{AppConfig, SpecialMode};
 use egui::ViewportCommand;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use std::sync::Arc;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
     ShowWindow,
-    ToggleBlueLight,
-    DisableOneHour,
-    DisableUntilSunrise,
-    ToggleMovieMode,
-    ToggleDarkroomMode,
-    ApplyProfile(String),
-    ExitApp,
+    ToggleQuickMenu { x: i32, y: i32 },
 }
 
 pub fn create_procedural_icon_rgba(size: u32) -> Vec<u8> {
@@ -77,82 +68,44 @@ pub fn load_eframe_icon() -> egui::IconData {
     }
 }
 
-struct MenuIds {
-    open: MenuId,
-    blue_light_toggle: MenuId,
-    blue_light_1h: MenuId,
-    blue_light_sunrise: MenuId,
-    blue_light_movie: MenuId,
-    blue_light_darkroom: MenuId,
-    exit: MenuId,
-    profiles: HashMap<MenuId, String>,
-}
-
 pub struct TrayManager {
     _tray_icon: TrayIcon,
-    ids: Arc<Mutex<MenuIds>>,
 }
 
 impl TrayManager {
     pub fn new(
-        config: &AppConfig,
-        filter_paused_temp: bool,
         egui_ctx: egui::Context,
         window_hidden: Arc<AtomicBool>,
+        main_hwnd: isize,
         on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
     ) -> Result<Self, String> {
-        let icon = Icon::from_rgba(create_procedural_icon_rgba(32), 32, 32)
-            .map_err(|e| format!("Failed creating tray icon: {}", e))?;
-
-        let (menu, ids) = build_menu(config, filter_paused_temp);
-        let tray_icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("Desktop Manager — Display & Blue Light Control")
-            .with_icon(icon)
-            .build()
-            .map_err(|e| format!("Failed building tray icon: {}", e))?;
-
-        let ids_arc = Arc::new(Mutex::new(ids));
-
-        // Zero-thread event-driven handlers (eliminates 20Hz polling thread).
-        let ids_menu = Arc::clone(&ids_arc);
-        let ctx_menu = egui_ctx.clone();
-        let hidden_menu = Arc::clone(&window_hidden);
-        let cb_menu = Arc::clone(&on_command);
-        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-            let cmd = {
-                let Ok(guard) = ids_menu.lock() else {
-                    return;
-                };
-                if ev.id == guard.open {
-                    Some(TrayCommand::ShowWindow)
-                } else if ev.id == guard.blue_light_toggle {
-                    Some(TrayCommand::ToggleBlueLight)
-                } else if ev.id == guard.blue_light_1h {
-                    Some(TrayCommand::DisableOneHour)
-                } else if ev.id == guard.blue_light_sunrise {
-                    Some(TrayCommand::DisableUntilSunrise)
-                } else if ev.id == guard.blue_light_movie {
-                    Some(TrayCommand::ToggleMovieMode)
-                } else if ev.id == guard.blue_light_darkroom {
-                    Some(TrayCommand::ToggleDarkroomMode)
-                } else if ev.id == guard.exit {
-                    Some(TrayCommand::ExitApp)
-                } else {
-                    guard
-                        .profiles
-                        .get(&ev.id)
-                        .cloned()
-                        .map(TrayCommand::ApplyProfile)
+        let mut last_err = String::new();
+        let mut built_tray = None;
+        for attempt in 0..6 {
+            let icon = Icon::from_rgba(create_procedural_icon_rgba(32), 32, 32)
+                .map_err(|e| format!("Failed creating tray icon: {}", e))?;
+            match TrayIconBuilder::new()
+                .with_tooltip("Desktop Manager — Display & Blue Light Control")
+                .with_icon(icon)
+                .build()
+            {
+                Ok(t) => {
+                    built_tray = Some(t);
+                    break;
                 }
-            };
-            if let Some(c) = cmd {
-                dispatch_cmd(c, &ctx_menu, &hidden_menu, &cb_menu);
+                Err(e) => {
+                    last_err = format!("Failed building tray icon: {}", e);
+                    if attempt < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                }
             }
-        }));
+        }
+        let tray_icon = built_tray.ok_or(last_err)?;
 
-        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-            if let TrayIconEvent::Click {
+        // Event-driven tray click handler: left-click opens full app, right-click toggles Quick Access flyout.
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| match ev {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
@@ -160,24 +113,38 @@ impl TrayManager {
             | TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
-            } = ev
-            {
-                dispatch_cmd(TrayCommand::ShowWindow, &egui_ctx, &window_hidden, &on_command);
+            } => {
+                dispatch_cmd(
+                    TrayCommand::ShowWindow,
+                    &egui_ctx,
+                    &window_hidden,
+                    main_hwnd,
+                    &on_command,
+                );
             }
+            TrayIconEvent::Click {
+                button: MouseButton::Right,
+                button_state: MouseButtonState::Up,
+                position,
+                ..
+            } => {
+                dispatch_cmd(
+                    TrayCommand::ToggleQuickMenu {
+                        x: position.x.round() as i32,
+                        y: position.y.round() as i32,
+                    },
+                    &egui_ctx,
+                    &window_hidden,
+                    main_hwnd,
+                    &on_command,
+                );
+            }
+            _ => {}
         }));
 
         Ok(Self {
             _tray_icon: tray_icon,
-            ids: ids_arc,
         })
-    }
-
-    pub fn rebuild_menu(&self, config: &AppConfig, filter_paused_temp: bool) {
-        let (menu, new_ids) = build_menu(config, filter_paused_temp);
-        if let Ok(mut g) = self.ids.lock() {
-            *g = new_ids;
-        }
-        self._tray_icon.set_menu(Some(Box::new(menu)));
     }
 
     pub fn update_tooltip(&self, text: &str) {
@@ -189,98 +156,21 @@ fn dispatch_cmd(
     cmd: TrayCommand,
     ctx: &egui::Context,
     window_hidden: &Arc<AtomicBool>,
+    main_hwnd: isize,
     on_command: &Arc<dyn Fn(TrayCommand) + Send + Sync>,
 ) {
     match &cmd {
         TrayCommand::ShowWindow => {
             window_hidden.store(false, Ordering::SeqCst);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            crate::win32::show_window_from_tray(main_hwnd);
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
-            return;
         }
-        TrayCommand::ExitApp => {
-            window_hidden.store(false, Ordering::SeqCst);
+        TrayCommand::ToggleQuickMenu { .. } => {
             on_command(cmd);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+            // Safe even when main window is hidden because our cloaked off-screen window keeps WS_VISIBLE = 1.
             ctx.request_repaint();
-            return;
-        }
-        _ => {}
-    }
-    on_command(cmd);
-    if !window_hidden.load(Ordering::SeqCst) {
-        ctx.request_repaint();
-    }
-}
-
-fn build_menu(config: &AppConfig, filter_paused_temp: bool) -> (Menu, MenuIds) {
-    let menu = Menu::new();
-    let open_item = MenuItem::new("Open Desktop Manager", true, None);
-    let _ = menu.append(&open_item);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-
-    let profile_sub = Submenu::new("Quick Switch Profile", true);
-    let mut profiles_map = HashMap::new();
-    if config.saved_profiles.is_empty() {
-        let empty_item = MenuItem::new("(No saved profiles yet)", false, None);
-        let _ = profile_sub.append(&empty_item);
-    } else {
-        for p in &config.saved_profiles {
-            let is_active = config.active_profile_id.as_deref() == Some(p.id.as_str());
-            let item = CheckMenuItem::new(&p.name, true, is_active, None);
-            profiles_map.insert(item.id().clone(), p.id.clone());
-            let _ = profile_sub.append(&item);
         }
     }
-    let _ = menu.append(&profile_sub);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-
-    let filter_label = if !config.blue_light.enabled {
-        "Enable Blue Light Filter"
-    } else if filter_paused_temp {
-        "Resume Blue Light Filter (Clear Pause)"
-    } else {
-        "Disable Blue Light Filter"
-    };
-    let blue_light_toggle = MenuItem::new(filter_label, true, None);
-    let blue_light_1h = MenuItem::new("Disable for 1 Hour", true, None);
-    let blue_light_sunrise = MenuItem::new("Disable Until Sunrise", true, None);
-    let blue_light_movie = CheckMenuItem::new(
-        "Movie Mode",
-        true,
-        config.blue_light.special_mode == SpecialMode::Movie,
-        None,
-    );
-    let blue_light_darkroom = CheckMenuItem::new(
-        "Darkroom Mode",
-        true,
-        config.blue_light.special_mode == SpecialMode::Darkroom,
-        None,
-    );
-
-    let _ = menu.append(&blue_light_toggle);
-    let _ = menu.append(&blue_light_1h);
-    let _ = menu.append(&blue_light_sunrise);
-    let _ = menu.append(&blue_light_movie);
-    let _ = menu.append(&blue_light_darkroom);
-    let _ = menu.append(&PredefinedMenuItem::separator());
-
-    let exit_item = MenuItem::new("Exit (Restore Gamma)", true, None);
-    let _ = menu.append(&exit_item);
-
-    let ids = MenuIds {
-        open: open_item.id().clone(),
-        blue_light_toggle: blue_light_toggle.id().clone(),
-        blue_light_1h: blue_light_1h.id().clone(),
-        blue_light_sunrise: blue_light_sunrise.id().clone(),
-        blue_light_movie: blue_light_movie.id().clone(),
-        blue_light_darkroom: blue_light_darkroom.id().clone(),
-        exit: exit_item.id().clone(),
-        profiles: profiles_map,
-    };
-
-    (menu, ids)
 }

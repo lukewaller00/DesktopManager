@@ -3,7 +3,7 @@ use crate::blue_light::solar::{
     compute_target_kelvin_and_phase, current_local_hour_and_offset, resolve_sunrise_sunset,
     SolarPhase,
 };
-use crate::config::{BlueLightSettings, SpecialMode, TransitionSpeed};
+use crate::config::{BlueLightSettings, TransitionSpeed};
 use crate::win32::foreground::{inspect_foreground_window, ForegroundInfo};
 use crate::win32::gamma::GammaManager;
 use std::collections::HashMap;
@@ -164,19 +164,6 @@ impl BlueLightEngine {
         }
     }
 
-    pub fn toggle_enabled(&self) {
-        if let Ok(mut g) = self.shared.0.lock() {
-            g.settings.enabled = !g.settings.enabled;
-            if g.settings.enabled {
-                g.disabled_until = None;
-                g.disabled_until_sunrise = false;
-            }
-            g.data_version = g.data_version.wrapping_add(1);
-            g.instant_snap = true;
-            self.shared.1.notify_one();
-        }
-    }
-
     pub fn disable_for_one_hour(&self) {
         if let Ok(mut g) = self.shared.0.lock() {
             g.disabled_until = Some(Instant::now() + StdDuration::from_secs(3600));
@@ -199,15 +186,6 @@ impl BlueLightEngine {
             g.settings.enabled = true;
             g.disabled_until = None;
             g.disabled_until_sunrise = false;
-            g.data_version = g.data_version.wrapping_add(1);
-            g.instant_snap = true;
-            self.shared.1.notify_one();
-        }
-    }
-
-    pub fn set_special_mode(&self, mode: SpecialMode) {
-        if let Ok(mut g) = self.shared.0.lock() {
-            g.settings.special_mode = mode;
             g.data_version = g.data_version.wrapping_add(1);
             g.instant_snap = true;
             self.shared.1.notify_one();

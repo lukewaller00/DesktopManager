@@ -55,9 +55,9 @@ Measured on Windows 10/11 x64 with 3 active monitors (release build, 3s–8s idl
 
 > Private commit and peak working set are dominated by the Windows OpenGL driver context across 3 monitors; the `v1.1.0` build ships as a standalone 2.03 MB binary importing only standard Windows system DLLs and sleeps at 0% idle CPU both when visible and when hidden in the system tray.
 
-## Building & Testing
+## Building & Packaging
 
-Requires Rust on Windows 10/11 (MSVC or GNU MinGW-w64):
+Requires Rust on Windows 10/11 (MSVC or GNU MinGW-w64) and [Inno Setup 6](https://jrsoftware.org/isinfo.php) for building the installer:
 
 ```powershell
 # Run unit and read-only display enumeration tests
@@ -65,6 +65,18 @@ cargo test
 
 # Build optimized release binary
 cargo build --release
+
+# Build installer, portable ZIP, standalone EXE, and SHA256SUMS.txt into dist\
+powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ```
 
-The compiled executable is written to `target\release\desktop-manager.exe`.
+### Installer & In-App Upgrades
+
+- **Installer (`DesktopManager-Setup-<version>.exe`)**: Per-user install by default (`%LOCALAPPDATA%\Programs\DesktopManager`, no UAC required) with optional All-Users mode, Start Menu & optional Desktop shortcuts, automatic Windows startup registration, full Apps & Features uninstaller, and graceful `--quit` shutdown during upgrades and uninstalls.
+- **In-App Auto-Updater**: Checks GitHub Releases via native Windows `WinHTTP` (TLS 1.3 + system proxy, zero extra crate dependencies), verifies downloads against `SHA256SUMS.txt` using Windows `BCrypt` SHA-256, and upgrades cleanly in place (silent Inno Setup upgrade for installed builds; atomic `.old`-backed swap for portable builds).
+- **CLI Flags**:
+  - `--minimized` — start hidden in the system tray.
+  - `--quick-menu` — start minimized and immediately open the tray Quick Access flyout.
+  - `--quit` — signal a running instance to restore gamma and exit gracefully.
+
+The compiled executable is written to `target\release\desktop-manager.exe` and packaged release artifacts to `dist\`.
