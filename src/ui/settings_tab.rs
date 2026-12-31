@@ -2,8 +2,10 @@ use crate::app::DesktopManagerApp;
 use crate::config::AppConfig;
 use crate::ui::tokens::*;
 use crate::ui::{card_frame, recessed_frame, widgets};
+use crate::updater::{self, UpdateStatus};
 use crate::win32::startup;
 use eframe::egui;
+use std::sync::Arc;
 
 pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
     widgets::section_header(
@@ -20,6 +22,258 @@ pub fn render(ui: &mut egui::Ui, app: &mut DesktopManagerApp) {
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             ui.set_width(max_measure);
+
+            // Card 0: Updates & Installation
+            card_frame().show(ui, |ui| {
+                let installed = updater::is_installed_mode();
+                let status = app.updater.status();
+
+                ui.horizontal(|ui| {
+                    widgets::card_title(
+                        ui,
+                        "Updates & Installation",
+                        Some("Check GitHub Releases, verify SHA-256 checksums, and upgrade in place"),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        if installed {
+                            widgets::pill_badge(ui, "INSTALLED", ACCENT_GREEN);
+                        } else {
+                            widgets::pill_badge(ui, "PORTABLE", ACCENT_PRIMARY);
+                        }
+                        widgets::pill_badge(
+                            ui,
+                            &format!("v{}", updater::CURRENT_VERSION),
+                            TEXT_SECONDARY,
+                        );
+                    });
+                });
+                ui.add_space(SPACE_3);
+
+                if widgets::setting_toggle_row(
+                    ui,
+                    "Check for Updates Automatically on Launch",
+                    "Runs a single lightweight HTTPS check against GitHub Releases 10 seconds after opening",
+                    &mut app.config.auto_check_updates,
+                    ACCENT_PRIMARY,
+                ) {
+                    app.save_config();
+                }
+
+                ui.add_space(SPACE_3);
+                recessed_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match status {
+                        UpdateStatus::Idle => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("No update check run in this session yet.")
+                                        .font(font_caption())
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if widgets::compact_secondary_button(
+                                            ui,
+                                            "Check for Updates",
+                                        )
+                                        .clicked()
+                                        {
+                                            app.updater.check_for_updates(
+                                                ui.ctx().clone(),
+                                                Arc::clone(&app.window_hidden),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        UpdateStatus::Checking => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Checking GitHub Releases...")
+                                        .font(font_caption())
+                                        .color(ACCENT_PRIMARY),
+                                );
+                            });
+                        }
+                        UpdateStatus::UpToDate { checked_version } => {
+                            ui.horizontal(|ui| {
+                                widgets::pill_badge(ui, "UP TO DATE", ACCENT_GREEN);
+                                ui.add_space(SPACE_2);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "You are running the latest version (v{}).",
+                                        checked_version
+                                    ))
+                                    .font(font_caption())
+                                    .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if widgets::compact_secondary_button(ui, "Check Again")
+                                            .clicked()
+                                        {
+                                            app.updater.check_for_updates(
+                                                ui.ctx().clone(),
+                                                Arc::clone(&app.window_hidden),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                        UpdateStatus::Available(info) => {
+                            ui.horizontal(|ui| {
+                                widgets::pill_badge(
+                                    ui,
+                                    &format!("UPDATE v{}", info.version),
+                                    ACCENT_GREEN,
+                                );
+                                ui.add_space(SPACE_2);
+                                let kind_label = match info.asset_kind {
+                                    updater::ReleaseAssetKind::Installer => "Silent installer upgrade",
+                                    updater::ReleaseAssetKind::PortableExe => "Portable executable swap",
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} ({:.2} MB){}",
+                                        kind_label,
+                                        info.asset_size as f64 / 1_048_576.0,
+                                        if info.expected_sha256.is_some() {
+                                            " • SHA-256 verified"
+                                        } else {
+                                            ""
+                                        }
+                                    ))
+                                    .font(font_caption())
+                                    .color(TEXT_SECONDARY),
+                                );
+                            });
+
+                            if !info.notes.is_empty() {
+                                ui.add_space(SPACE_2);
+                                egui::ScrollArea::vertical()
+                                    .max_height(88.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&info.notes)
+                                                .font(font_mono_sm())
+                                                .color(TEXT_MUTED),
+                                        );
+                                    });
+                            }
+
+                            ui.add_space(SPACE_3);
+                            ui.horizontal(|ui| {
+                                if widgets::compact_primary_button(
+                                    ui,
+                                    "Download & Upgrade",
+                                    ACCENT_GREEN,
+                                )
+                                .clicked()
+                                {
+                                    app.updater.start_download(
+                                        info.clone(),
+                                        ui.ctx().clone(),
+                                        Arc::clone(&app.window_hidden),
+                                    );
+                                }
+                                ui.add_space(SPACE_2);
+                                if widgets::ghost_button(ui, "Release Notes").clicked() {
+                                    crate::win32::open_url_in_browser(&info.release_url);
+                                }
+                            });
+                        }
+                        UpdateStatus::Downloading {
+                            version,
+                            downloaded,
+                            total,
+                        } => {
+                            let frac = if total > 0 {
+                                (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("Downloading v{}...", version))
+                                        .font(font_label())
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let text = if total > 0 {
+                                            format!(
+                                                "{:.2} / {:.2} MB",
+                                                downloaded as f64 / 1_048_576.0,
+                                                total as f64 / 1_048_576.0
+                                            )
+                                        } else {
+                                            format!("{:.2} MB", downloaded as f64 / 1_048_576.0)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .font(font_mono_sm())
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(SPACE_2);
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 6.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(bar_rect, 3.0, SURFACE_CONTROL);
+                            let fill_w = (bar_rect.width() * frac).max(6.0);
+                            let fill_rect = egui::Rect::from_min_size(
+                                bar_rect.min,
+                                egui::vec2(fill_w, bar_rect.height()),
+                            );
+                            ui.painter().rect_filled(fill_rect, 3.0, ACCENT_PRIMARY);
+                        }
+                        UpdateStatus::Verifying { version } => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Verifying SHA-256 signature for v{}...",
+                                    version
+                                ))
+                                .font(font_caption())
+                                .color(ACCENT_AMBER),
+                            );
+                        }
+                        UpdateStatus::Error(err) => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .font(font_caption())
+                                        .color(ACCENT_RED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if widgets::compact_secondary_button(ui, "Retry").clicked()
+                                        {
+                                            app.updater.check_for_updates(
+                                                ui.ctx().clone(),
+                                                Arc::clone(&app.window_hidden),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(SPACE_4);
 
             // Card 1: Application Behavior
             card_frame().show(ui, |ui| {

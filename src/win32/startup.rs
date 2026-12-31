@@ -57,3 +57,46 @@ pub fn set_startup_enabled(enabled: bool) -> Result<(), String> {
         res
     }
 }
+
+pub fn sync_startup_path_if_enabled() {
+    if !is_startup_enabled() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let expected = format!("\"{}\" --minimized", exe.display());
+
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let val = to_wide_null(VALUE_NAME);
+    let current = unsafe {
+        let mut hkey = Default::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey)
+            .is_err()
+        {
+            return;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut size_bytes = (buf.len() * 2) as u32;
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut size_bytes),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok {
+            let len_u16 = (size_bytes as usize) / 2;
+            Some(crate::win32::utf16_to_string(&buf[..len_u16.min(buf.len())]))
+        } else {
+            None
+        }
+    };
+
+    if current.as_deref() != Some(expected.as_str()) {
+        let _ = set_startup_enabled(true);
+    }
+}

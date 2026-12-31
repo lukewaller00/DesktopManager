@@ -193,10 +193,16 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
     pub restore_gamma_on_exit: bool,
     pub start_with_windows: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub software_brightness_per_monitor: std::collections::HashMap<String, f32>,
     #[serde(default)]
     pub force_software_brightness: std::collections::HashMap<String, bool>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -208,6 +214,7 @@ impl Default for AppConfig {
             minimize_to_tray_on_close: true,
             restore_gamma_on_exit: true,
             start_with_windows: false,
+            auto_check_updates: true,
             software_brightness_per_monitor: std::collections::HashMap::new(),
             force_software_brightness: std::collections::HashMap::new(),
         }

@@ -4,6 +4,7 @@ pub mod displays_tab;
 pub mod icons;
 pub mod layout_canvas;
 pub mod profiles_tab;
+pub mod quick_menu;
 pub mod settings_tab;
 pub mod tokens;
 pub mod widgets;
@@ -233,7 +234,13 @@ fn handle_frameless_resize(ctx: &egui::Context) {
     }
 }
 
-fn nav_button(ui: &mut egui::Ui, tab: AppTab, label: &str, selected: bool) -> bool {
+fn nav_button(
+    ui: &mut egui::Ui,
+    tab: AppTab,
+    label: &str,
+    selected: bool,
+    show_badge_dot: bool,
+) -> bool {
     let desired = egui::vec2(ui.available_width(), 36.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let painter = ui.painter();
@@ -295,6 +302,14 @@ fn nav_button(ui: &mut egui::Ui, tab: AppTab, label: &str, selected: bool) -> bo
         galley,
         text_col,
     );
+
+    if show_badge_dot {
+        painter.circle_filled(
+            egui::pos2(rect.right() - 12.0, rect.center().y),
+            4.0,
+            ACCENT_GREEN,
+        );
+    }
 
     resp.clicked()
 }
@@ -373,7 +388,7 @@ pub fn render_app(ctx: &egui::Context, app: &mut DesktopManagerApp) {
                 (AppTab::Profiles, "Saved Profiles"),
             ];
             for (tab, label) in primary_nav {
-                if nav_button(ui, tab, label, app.active_tab == tab) {
+                if nav_button(ui, tab, label, app.active_tab == tab, false) {
                     app.active_tab = tab;
                 }
                 ui.add_space(SPACE_1);
@@ -424,8 +439,13 @@ pub fn render_app(ctx: &egui::Context, app: &mut DesktopManagerApp) {
                     });
 
                 ui.add_space(SPACE_3);
-                if nav_button(ui, AppTab::Settings, "Settings", app.active_tab == AppTab::Settings)
-                {
+                if nav_button(
+                    ui,
+                    AppTab::Settings,
+                    "Settings",
+                    app.active_tab == AppTab::Settings,
+                    app.updater.is_available(),
+                ) {
                     app.active_tab = AppTab::Settings;
                 }
             });

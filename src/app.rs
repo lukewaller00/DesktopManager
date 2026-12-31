@@ -1,6 +1,9 @@
 use crate::config::{AppConfig, MonitorSnapshot, Orientation, SavedProfile, SpecialMode};
 use crate::blue_light::engine::{BlueLightEngine, BlueLightRuntimeStatus};
 use crate::tray::{TrayCommand, TrayManager};
+use crate::ui::quick_menu::{self, QuickMenuAction, QuickMenuState};
+use crate::updater::{UpdateStatus, UpdateWorker};
+use crate::win32::QuitEventGuard;
 use crate::win32::brightness::{BrightnessWorker, DdcState};
 use crate::win32::color_profile::{
     list_monitor_profiles, list_system_icc_profiles, pick_effective_device_key,
@@ -11,6 +14,7 @@ use crate::win32::display::{
 };
 use crate::win32::startup;
 use eframe::egui;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,11 +134,7 @@ impl Default for ProfileEditorState {
 }
 
 pub struct SharedTrayBridge {
-    pub config: AppConfig,
-    pub monitors: Vec<MonitorInfo>,
-    pub exit_requested: bool,
-    pub dirty_from_tray: bool,
-    pub last_tray_message: Option<String>,
+    pub quick_menu_toggle: Option<(i32, i32)>,
 }
 
 pub struct DesktopManagerApp {
@@ -161,17 +161,40 @@ pub struct DesktopManagerApp {
     pub bridge: Arc<Mutex<SharedTrayBridge>>,
     pub shutdown_clean: Arc<AtomicBool>,
     pub window_hidden: Arc<AtomicBool>,
+    pub main_hwnd: isize,
     pub start_minimized: bool,
     pub applied_initial_minimize: bool,
-    pub last_tray_menu_signature: (usize, Option<String>, bool, bool, SpecialMode),
     pub last_ddc_version: u64,
     pub last_tray_tooltip: String,
     pub startup_trim_at: Option<Instant>,
+    pub quick_menu: Option<QuickMenuState>,
+    pub last_quick_menu_closed_at: Option<Instant>,
+    pub quit_event: Option<QuitEventGuard>,
+    pub updater: UpdateWorker,
+    pub auto_update_check_at: Option<Instant>,
 }
 
 impl DesktopManagerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_minimized: bool,
+        open_quick_menu: bool,
+        quit_event: Option<QuitEventGuard>,
+    ) -> Self {
         crate::ui::apply_theme(&cc.egui_ctx);
+
+        let main_hwnd = cc
+            .window_handle()
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+
+        if start_minimized {
+            crate::win32::hide_window_to_tray(main_hwnd);
+        }
 
         let mut config = AppConfig::load();
         config.start_with_windows = startup::is_startup_enabled();
@@ -208,29 +231,25 @@ impl DesktopManagerApp {
         }
 
         let bridge = Arc::new(Mutex::new(SharedTrayBridge {
-            config: config.clone(),
-            monitors: monitors.clone(),
-            exit_requested: false,
-            dirty_from_tray: false,
-            last_tray_message: None,
+            quick_menu_toggle: None,
         }));
 
         let bridge_bg = Arc::clone(&bridge);
-        let bl_bg = blue_light_engine.clone();
-        let ddc_bg = ddc_worker.clone();
         let shutdown_clean = Arc::new(AtomicBool::new(false));
         let window_hidden = Arc::new(AtomicBool::new(start_minimized));
-        let shutdown_bg = Arc::clone(&shutdown_clean);
 
         let on_tray_cmd: Arc<dyn Fn(TrayCommand) + Send + Sync> = Arc::new(move |cmd| {
-            handle_tray_command(cmd, &bridge_bg, &bl_bg, &ddc_bg, &shutdown_bg);
+            if let TrayCommand::ToggleQuickMenu { x, y } = cmd {
+                if let Ok(mut b) = bridge_bg.lock() {
+                    b.quick_menu_toggle = Some((x, y));
+                }
+            }
         });
 
         let tray = match TrayManager::new(
-            &config,
-            false,
             cc.egui_ctx.clone(),
             Arc::clone(&window_hidden),
+            main_hwnd,
             on_tray_cmd,
         ) {
             Ok(t) => Some(t),
@@ -242,15 +261,15 @@ impl DesktopManagerApp {
             }
         };
 
+        let quick_menu = if open_quick_menu {
+            Some(QuickMenuState::new(crate::win32::primary_tray_anchor()))
+        } else {
+            None
+        };
+
+        let auto_check_updates = config.auto_check_updates;
         let mut app = Self {
             active_tab: AppTab::Displays,
-            last_tray_menu_signature: (
-                config.saved_profiles.len(),
-                config.active_profile_id.clone(),
-                config.blue_light.enabled,
-                false,
-                config.blue_light.special_mode,
-            ),
             config,
             monitors,
             drafts,
@@ -273,11 +292,21 @@ impl DesktopManagerApp {
             bridge,
             shutdown_clean,
             window_hidden,
+            main_hwnd,
             start_minimized,
             applied_initial_minimize: false,
             last_ddc_version: u64::MAX,
             last_tray_tooltip: String::new(),
             startup_trim_at: Some(Instant::now() + Duration::from_secs(2)),
+            quick_menu,
+            last_quick_menu_closed_at: None,
+            quit_event,
+            updater: UpdateWorker::new(),
+            auto_update_check_at: if auto_check_updates {
+                Some(Instant::now() + Duration::from_secs(10))
+            } else {
+                None
+            },
         };
 
         app.log_event(format!(
@@ -303,14 +332,9 @@ impl DesktopManagerApp {
     }
 
     pub fn save_config(&mut self) {
-        if let Ok(mut b) = self.bridge.lock() {
-            b.config = self.config.clone();
-            b.monitors = self.monitors.clone();
-        }
         if let Err(e) = self.config.save() {
             self.notify(format!("Config save warning: {}", e));
         }
-        self.refresh_tray_menu_if_needed();
     }
 
     pub fn refresh_monitors(&mut self) {
@@ -339,9 +363,6 @@ impl DesktopManagerApp {
             names.push(m.device_name.clone());
         }
         self.blue_light_engine.update_monitors(names, soft_map);
-        if let Ok(mut b) = self.bridge.lock() {
-            b.monitors = self.monitors.clone();
-        }
         self.log_event(format!("Refreshed monitors ({} found)", self.monitors.len()));
     }
 
@@ -490,55 +511,109 @@ impl DesktopManagerApp {
         self.save_config();
     }
 
-    fn refresh_tray_menu_if_needed(&mut self) {
-        let paused = self.blue_light_engine.is_paused_temporarily();
-        let sig = (
-            self.config.saved_profiles.len(),
-            self.config.active_profile_id.clone(),
-            self.config.blue_light.enabled,
-            paused,
-            self.config.blue_light.special_mode,
-        );
-        if sig != self.last_tray_menu_signature {
-            if let Some(tray) = &self.tray {
-                tray.rebuild_menu(&self.config, paused);
+    fn update_tray_tooltip(&mut self) {
+        if let Some(tray) = &self.tray {
+            let state_str = if let Some(r) = &self.blue_light_status.disable_reason {
+                r.label()
+            } else {
+                match self.config.blue_light.special_mode {
+                    SpecialMode::Normal => {
+                        format!("{:.0}K", self.blue_light_status.current_kelvin)
+                    }
+                    SpecialMode::Movie => "Movie Mode".to_string(),
+                    SpecialMode::Darkroom => "Darkroom".to_string(),
+                }
+            };
+            let tip = format!("Desktop Manager — Blue Light Filter: {}", state_str);
+            if tip != self.last_tray_tooltip {
+                tray.update_tooltip(&tip);
+                self.last_tray_tooltip = tip;
             }
-            self.last_tray_menu_signature = sig;
         }
     }
 
-    fn sync_from_tray_bridge(&mut self, ctx: &egui::Context) {
-        let (dirty, exit_req, msg, new_cfg) = {
-            let mut b = match self.bridge.lock() {
-                Ok(b) => b,
-                Err(_) => return,
-            };
-            let dirty = b.dirty_from_tray;
-            let exit_req = b.exit_requested;
-            let msg = b.last_tray_message.take();
-            let new_cfg = if dirty {
-                b.dirty_from_tray = false;
-                Some(b.config.clone())
+    fn sync_from_tray_bridge(&mut self) {
+        let toggle = self
+            .bridge
+            .lock()
+            .ok()
+            .and_then(|mut b| b.quick_menu_toggle.take());
+
+        if let Some(pos) = toggle {
+            if self.quick_menu.is_some() {
+                self.quick_menu = None;
+                self.last_quick_menu_closed_at = Some(Instant::now());
+            } else if self
+                .last_quick_menu_closed_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+            {
+                // Ignore right-click bounce immediately after focus-loss dismissal.
             } else {
-                None
-            };
-            (dirty, exit_req, msg, new_cfg)
+                self.quick_menu = Some(QuickMenuState::new(pos));
+                if self.ddc_states.is_empty() {
+                    self.ddc_worker.refresh_all();
+                }
+            }
+        }
+    }
+
+    fn render_quick_menu_viewport(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.quick_menu.take() else {
+            return;
         };
 
-        if dirty {
-            if let Some(cfg) = new_cfg {
-                self.config = cfg;
+        let ppp = ctx.pixels_per_point().max(1.0);
+        let w_pts = quick_menu::QUICK_MENU_WIDTH;
+        let h_pts = quick_menu::estimate_height(self);
+        let (x_px, y_px) = crate::win32::compute_flyout_position(
+            state.anchor_px.0,
+            state.anchor_px.1,
+            (w_pts * ppp).round() as i32,
+            (h_pts * ppp).round() as i32,
+        );
+
+        let id = egui::ViewportId::from_hash_of("tray_quick_access");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(quick_menu::QUICK_MENU_TITLE)
+            .with_inner_size([w_pts, h_pts])
+            .with_position([x_px as f32 / ppp, y_px as f32 / ppp])
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false);
+
+        let mut action = QuickMenuAction::KeepOpen;
+        ctx.show_viewport_immediate(id, builder, |vctx, _class| {
+            action = quick_menu::render_quick_menu(vctx, self, &mut state);
+        });
+
+        match action {
+            QuickMenuAction::KeepOpen => {
+                self.quick_menu = Some(state);
             }
-            self.refresh_monitors();
-        }
-        if let Some(m) = msg {
-            self.notify(m);
-        }
-        if exit_req {
-            self.shutdown_clean.store(true, Ordering::SeqCst);
-            self.blue_light_engine.shutdown();
-            self.ddc_worker.shutdown();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            QuickMenuAction::Close => {
+                self.last_quick_menu_closed_at = Some(Instant::now());
+                ctx.request_repaint();
+                if self.window_hidden.load(Ordering::SeqCst) {
+                    crate::win32::trim_working_set();
+                }
+            }
+            QuickMenuAction::OpenMainApp => {
+                self.last_quick_menu_closed_at = Some(Instant::now());
+                self.window_hidden.store(false, Ordering::SeqCst);
+                crate::win32::show_window_from_tray(self.main_hwnd);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            QuickMenuAction::ExitApp => {
+                self.shutdown_clean.store(true, Ordering::SeqCst);
+                self.blue_light_engine.shutdown();
+                self.ddc_worker.shutdown();
+                self.window_hidden.store(false, Ordering::SeqCst);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -609,12 +684,42 @@ impl DesktopManagerApp {
 
 impl eframe::App for DesktopManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.quit_event.as_ref().is_some_and(|q| q.is_signaled()) {
+            self.shutdown_clean.store(true, Ordering::SeqCst);
+            self.quick_menu = None;
+            self.blue_light_engine.shutdown();
+            self.ddc_worker.shutdown();
+            let _ = self.config.save();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if let Some(ready) = self.updater.take_ready_upgrade() {
+            self.blue_light_engine.shutdown();
+            self.ddc_worker.shutdown();
+            let _ = self.config.save();
+            match crate::updater::launch_upgrade_and_prepare_exit(&ready) {
+                Ok(()) => {
+                    self.shutdown_clean.store(true, Ordering::SeqCst);
+                    self.quick_menu = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                Err(e) => {
+                    self.notify(format!("Upgrade launch failed: {}", e));
+                }
+            }
+        }
+
         if self.start_minimized && !self.applied_initial_minimize {
             self.applied_initial_minimize = true;
             self.window_hidden.store(true, Ordering::SeqCst);
             self.startup_trim_at = None;
-            crate::win32::trim_working_set();
-            return;
+            crate::win32::hide_window_to_tray(self.main_hwnd);
+            if self.quick_menu.is_none() {
+                crate::win32::trim_working_set();
+                return;
+            }
         }
 
         if let Some(trim_at) = self.startup_trim_at {
@@ -629,7 +734,7 @@ impl eframe::App for DesktopManagerApp {
             if self.config.minimize_to_tray_on_close && !self.shutdown_clean.load(Ordering::SeqCst) {
                 self.window_hidden.store(true, Ordering::SeqCst);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                crate::win32::hide_window_to_tray(self.main_hwnd);
                 crate::win32::trim_working_set();
                 return;
             } else {
@@ -639,36 +744,43 @@ impl eframe::App for DesktopManagerApp {
         }
 
         if self.window_hidden.load(Ordering::SeqCst) {
-            self.sync_from_tray_bridge(ctx);
-            return;
+            if !crate::win32::is_window_hidden_to_tray(self.main_hwnd) {
+                self.window_hidden.store(false, Ordering::SeqCst);
+                crate::win32::uncloak_window(self.main_hwnd);
+            } else {
+                crate::win32::ensure_hidden_toolwindow(self.main_hwnd);
+                self.sync_from_tray_bridge();
+                let ddc_ver = self.ddc_worker.version();
+                if ddc_ver != self.last_ddc_version {
+                    self.ddc_states = self.ddc_worker.snapshot();
+                    self.last_ddc_version = ddc_ver;
+                }
+                self.blue_light_status = self.blue_light_engine.status();
+                self.update_tray_tooltip();
+                self.render_quick_menu_viewport(ctx);
+                if self.quick_menu.is_some() {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+                return;
+            }
         }
 
-        self.sync_from_tray_bridge(ctx);
+        self.sync_from_tray_bridge();
         let ddc_ver = self.ddc_worker.version();
         if ddc_ver != self.last_ddc_version {
             self.ddc_states = self.ddc_worker.snapshot();
             self.last_ddc_version = ddc_ver;
         }
         self.blue_light_status = self.blue_light_engine.status();
-        self.refresh_tray_menu_if_needed();
+        self.update_tray_tooltip();
 
-        if let Some(tray) = &self.tray {
-            let state_str = if let Some(r) = &self.blue_light_status.disable_reason {
-                r.label()
-            } else {
-                match self.config.blue_light.special_mode {
-                    SpecialMode::Normal => {
-                        format!("{:.0}K", self.blue_light_status.current_kelvin)
-                    }
-                    SpecialMode::Movie => "Movie Mode".to_string(),
-                    SpecialMode::Darkroom => "Darkroom".to_string(),
-                }
-            };
-            let tip = format!("Desktop Manager — Blue Light Filter: {}", state_str);
-            if tip != self.last_tray_tooltip {
-                tray.update_tooltip(&tip);
-                self.last_tray_tooltip = tip;
-            }
+        if self
+            .auto_update_check_at
+            .is_some_and(|t| Instant::now() >= t)
+        {
+            self.auto_update_check_at = None;
+            self.updater
+                .check_for_updates(ctx.clone(), Arc::clone(&self.window_hidden));
         }
 
         // Check 15-second safety revert expiration
@@ -686,7 +798,13 @@ impl eframe::App for DesktopManagerApp {
         }
 
         self.render_identify_viewports(ctx);
+        self.render_quick_menu_viewport(ctx);
         crate::ui::render_app(ctx, self);
+
+        let updating = matches!(
+            self.updater.status(),
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. }
+        );
 
         let needs_fast_tick = self.pending_revert.is_some()
             || self.identify_until.is_some()
@@ -695,7 +813,8 @@ impl eframe::App for DesktopManagerApp {
                 .abs()
                 > 1.0
             || self.toast.is_some()
-            || self.startup_trim_at.is_some();
+            || self.startup_trim_at.is_some()
+            || updating;
 
         if needs_fast_tick {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -809,89 +928,4 @@ pub fn execute_apply_profile(
 
     config.active_profile_id = Some(profile.id.clone());
     Ok(format!("Applied profile '{}'", profile.name))
-}
-
-fn handle_tray_command(
-    cmd: TrayCommand,
-    bridge: &Arc<Mutex<SharedTrayBridge>>,
-    blue_light: &BlueLightEngine,
-    ddc: &BrightnessWorker,
-    shutdown_clean: &Arc<AtomicBool>,
-) {
-    let mut b = match bridge.lock() {
-        Ok(b) => b,
-        Err(_) => return,
-    };
-
-    match cmd {
-        TrayCommand::ShowWindow => {}
-        TrayCommand::ToggleBlueLight => {
-            if blue_light.is_paused_temporarily() {
-                blue_light.clear_temporary_disables();
-                b.config.blue_light.enabled = true;
-            } else {
-                blue_light.toggle_enabled();
-                b.config.blue_light.enabled = !b.config.blue_light.enabled;
-            }
-            b.dirty_from_tray = true;
-            let _ = b.config.save();
-        }
-        TrayCommand::DisableOneHour => {
-            blue_light.disable_for_one_hour();
-            b.last_tray_message = Some("Blue light filter paused for 1 hour".to_string());
-            b.dirty_from_tray = true;
-        }
-        TrayCommand::DisableUntilSunrise => {
-            blue_light.disable_until_sunrise();
-            b.last_tray_message = Some("Blue light filter paused until sunrise".to_string());
-            b.dirty_from_tray = true;
-        }
-        TrayCommand::ToggleMovieMode => {
-            let next = if b.config.blue_light.special_mode == SpecialMode::Movie {
-                SpecialMode::Normal
-            } else {
-                SpecialMode::Movie
-            };
-            b.config.blue_light.special_mode = next;
-            blue_light.set_special_mode(next);
-            b.dirty_from_tray = true;
-            let _ = b.config.save();
-        }
-        TrayCommand::ToggleDarkroomMode => {
-            let next = if b.config.blue_light.special_mode == SpecialMode::Darkroom {
-                SpecialMode::Normal
-            } else {
-                SpecialMode::Darkroom
-            };
-            b.config.blue_light.special_mode = next;
-            blue_light.set_special_mode(next);
-            b.dirty_from_tray = true;
-            let _ = b.config.save();
-        }
-        TrayCommand::ApplyProfile(id) => {
-            if let Some(profile) = b
-                .config
-                .saved_profiles
-                .iter()
-                .find(|p| p.id == id)
-                .cloned()
-            {
-                let monitors = b.monitors.clone();
-                match execute_apply_profile(&profile, &monitors, &mut b.config, blue_light, ddc) {
-                    Ok(msg) => {
-                        b.last_tray_message = Some(msg);
-                        b.dirty_from_tray = true;
-                        let _ = b.config.save();
-                    }
-                    Err(e) => {
-                        b.last_tray_message = Some(format!("Tray profile error: {}", e));
-                    }
-                }
-            }
-        }
-        TrayCommand::ExitApp => {
-            shutdown_clean.store(true, Ordering::SeqCst);
-            b.exit_requested = true;
-        }
-    }
 }
