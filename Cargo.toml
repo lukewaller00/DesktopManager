@@ -1,6 +1,6 @@
 [package]
 name = "desktop-manager"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "Windows desktop monitor manager with layout, resolution/Hz, DDC/CI brightness, blue light filter, ICC color profiles, and saved profiles"
 

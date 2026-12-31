@@ -36,14 +36,14 @@ pub enum QuickMenuAction {
 }
 
 pub fn estimate_height(app: &DesktopManagerApp) -> f32 {
-    let base = 224.0;
-    let monitors_h = app.monitors.len().max(1) as f32 * 56.0;
+    let base = 312.0;
+    let monitors_h = app.monitors.len().max(1) as f32 * 62.0;
     let profiles_h = if app.config.saved_profiles.is_empty() {
         0.0
     } else {
-        66.0
+        76.0
     };
-    (base + monitors_h + profiles_h).clamp(248.0, 640.0)
+    (base + monitors_h + profiles_h).clamp(320.0, 680.0)
 }
 
 pub fn render_quick_menu(
@@ -75,8 +75,17 @@ pub fn render_quick_menu(
     let outer = egui::Frame::new()
         .fill(SURFACE_OVERLAY)
         .stroke(egui::Stroke::new(1.0_f32, TONAL_RIM_OVERLAY))
-        .corner_radius(RADIUS_XL)
-        .inner_margin(egui::Margin::same(SPACE_4 as i8));
+        .inner_margin(egui::Margin {
+            left: SPACE_4 as i8,
+            right: SPACE_4 as i8,
+            top: SPACE_4 as i8,
+            bottom: SPACE_2 as i8,
+        });
+
+    let footer_frame = egui::Frame::new()
+        .fill(SURFACE_FOOTER_STRIP)
+        .stroke(egui::Stroke::NONE)
+        .inner_margin(egui::Margin::symmetric(SPACE_4 as i8, SPACE_3 as i8));
 
     let card = || {
         egui::Frame::new()
@@ -85,6 +94,28 @@ pub fn render_quick_menu(
             .corner_radius(RADIUS_LG)
             .inner_margin(egui::Margin::same(SPACE_3 as i8))
     };
+
+    // Pinned footer ensures Open App and Quit App are always visible regardless of monitor/profile count.
+    egui::TopBottomPanel::bottom("quick_menu_footer")
+        .show_separator_line(false)
+        .frame(footer_frame)
+        .show(vctx, |ui| {
+            ui.horizontal(|ui| {
+                if widgets::compact_secondary_button(ui, "Open App").clicked() {
+                    action = QuickMenuAction::OpenMainApp;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::danger_button(ui, "Quit App")
+                        .on_hover_text(
+                            "Restore monitor gamma and shut down Desktop Manager completely",
+                        )
+                        .clicked()
+                    {
+                        action = QuickMenuAction::ExitApp;
+                    }
+                });
+            });
+        });
 
     egui::CentralPanel::default()
         .frame(outer)
@@ -107,7 +138,10 @@ pub fn render_quick_menu(
 
             ui.add_space(SPACE_3);
 
-            // Blue Light Filter Card
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Blue Light Filter Card
             card().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
@@ -336,24 +370,11 @@ pub fn render_quick_menu(
                     });
                 });
 
-                if let Some(id) = apply_id {
-                    app.apply_profile_by_id(&id);
-                }
-            }
-
-            ui.add_space(SPACE_3);
-
-            // Footer
-            ui.horizontal(|ui| {
-                if widgets::compact_secondary_button(ui, "Open App").clicked() {
-                    action = QuickMenuAction::OpenMainApp;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::danger_button(ui, "Exit").clicked() {
-                        action = QuickMenuAction::ExitApp;
+                    if let Some(id) = apply_id {
+                        app.apply_profile_by_id(&id);
                     }
+                }
                 });
-            });
         });
 
     // Focus once on open so clicking outside cleanly fires focus-loss auto-dismiss.
